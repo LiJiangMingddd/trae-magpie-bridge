@@ -1,0 +1,18 @@
+# runtime data (contains sign-in tokens / conversation history)
+data/idea-session.json
+data/state.json
+data/*.json
+!data/*.example.json
+
+# capture logs (contain request headers with x-ide-token and personal paths)
+logs/
+*.log
+
+# original / patched plugin jars and local backups
+backup/
+*.jar
+
+# build artifacts
+*.class
+node_modules/
+tmp/

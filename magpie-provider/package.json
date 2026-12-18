@@ -1,0 +1,10 @@
+{
+  "name": "magpie-trae-idea-provider",
+  "version": "0.1.0",
+  "description": "Trae (JetBrains IDEA plugin) provider for magpie: uses the signed-in IDEA plugin's account through the local bridge",
+  "type": "module",
+  "main": "./trae-idea-provider.mjs",
+  "files": ["trae-idea-provider.mjs", "lib"],
+  "keywords": ["magpie", "magpie-plugin", "opencode-plugin", "trae", "idea"],
+  "license": "MIT"
+}

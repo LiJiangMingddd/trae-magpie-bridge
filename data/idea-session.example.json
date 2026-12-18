@@ -1,0 +1,13 @@
+{
+  "token": "<x-ide-token: the Cloud-IDE-JWT string from the plugin's request headers>",
+  "deviceId": "0000000000000000",
+  "appId": "a4c6c500-6846-45b6-94f6-1b231eb53742",
+  "appVersion": "default",
+  "ideVersion": "1.7.0.6",
+  "ideVersionCode": "1007000006",
+  "appVersionCode": "1007000006",
+  "pluginChannel": "jetbrain",
+  "ideVersionType": "stable",
+  "trafficType": "prod",
+  "updatedAt": 0
+}

@@ -1,0 +1,141 @@
+[
+  {
+    "id": "Doubao-Seed-2.0-Code",
+    "name": "Seed-2.1-Turbo",
+    "fn": "chat_v3",
+    "context": 240000,
+    "output": 16000,
+    "images": true
+  },
+  {
+    "id": "Doubao_1_6",
+    "name": "Seed-Code",
+    "fn": "chat_v3",
+    "context": 116000,
+    "output": 16000,
+    "images": true,
+    "note": "upstream currently returns 3003 model service unavailable"
+  },
+  {
+    "id": "Doubao-Seed-Code",
+    "name": "Seed-Code",
+    "fn": "chat_v3",
+    "context": 260000,
+    "output": 16000,
+    "images": true
+  },
+  {
+    "id": "minimax-m2.7",
+    "name": "MiniMax-M2.7",
+    "fn": "chat_v3",
+    "context": 1000000,
+    "output": 16000,
+    "images": false
+  },
+  {
+    "id": "minimax-m2.5",
+    "name": "MiniMax-M2.5",
+    "fn": "chat_v3",
+    "context": 116000,
+    "output": 16000,
+    "images": false,
+    "note": "upstream currently returns 3003 model service unavailable"
+  },
+  {
+    "id": "glm-5.1",
+    "name": "GLM-5.1",
+    "fn": "chat_v3",
+    "context": 1000000,
+    "output": 16000,
+    "images": false
+  },
+  {
+    "id": "glm-5v-turbo",
+    "name": "GLM-5V-Turbo",
+    "fn": "chat_v3",
+    "context": 1000000,
+    "output": 16000,
+    "images": true
+  },
+  {
+    "id": "glm-5",
+    "name": "GLM-5",
+    "fn": "chat_v3",
+    "context": 1000000,
+    "output": 16000,
+    "images": false
+  },
+  {
+    "id": "kimi-k2",
+    "name": "Kimi-K2-0905",
+    "fn": "chat_v3",
+    "context": 240000,
+    "output": 16000,
+    "images": false
+  },
+  {
+    "id": "DeepSeek-V4-Pro",
+    "name": "DeepSeek-V4-Pro",
+    "fn": "chat_v3",
+    "context": 1000000,
+    "output": 16000,
+    "images": false
+  },
+  {
+    "id": "DeepSeek-V4-Flash",
+    "name": "DeepSeek-V4-Flash",
+    "fn": "chat_v3",
+    "context": 1000000,
+    "output": 16000,
+    "images": false
+  },
+  {
+    "id": "kimi-k2.6",
+    "name": "Kimi-K2.6",
+    "fn": "chat_v3",
+    "context": 1000000,
+    "output": 16000,
+    "images": true
+  },
+  {
+    "id": "qwen-3.6-plus",
+    "name": "Qwen3.6-Plus",
+    "fn": "chat_v3",
+    "context": 1000000,
+    "output": 16000,
+    "images": true
+  },
+  {
+    "id": "qwen-3.5",
+    "name": "Qwen3.5-Plus",
+    "fn": "chat_v3",
+    "context": 870000,
+    "output": 16000,
+    "images": true
+  },
+  {
+    "id": "qwen3-coder",
+    "name": "Qwen-3-Coder",
+    "fn": "chat_v3",
+    "context": 785000,
+    "output": 16000,
+    "images": false
+  },
+  {
+    "id": "minimax-m2.1",
+    "name": "MiniMax-M2.1",
+    "fn": "chat_v3",
+    "context": 116000,
+    "output": 16000,
+    "images": false,
+    "note": "upstream currently returns 3003 model service unavailable"
+  },
+  {
+    "id": "glm-4.6",
+    "name": "GLM-4.6",
+    "fn": "chat_v3",
+    "context": 630000,
+    "output": 16000,
+    "images": false
+  }
+]

@@ -1,0 +1,110 @@
+{
+ "config_name": "qwen-3.6-plus",
+ "model_name": "qwen-3.6-plus__dev",
+ "extra_config": {
+  "apply_file_path": true,
+  "enable_invalid_json_hint": true,
+  "is_new_pe": true,
+  "native_function_call": true,
+  "use_v2_process": true
+ },
+ "model_extra_config": {
+  "cloud_agent_snippet_content_max_char_count": 20000,
+  "enable_ai_sandbox_awareness": true,
+  "enable_command_exit_code_semantics": true,
+  "enable_content_loop_detection": true,
+  "enable_duplicated_tool_calls_reminder": true,
+  "enable_inject_chat_memory_variables": true,
+  "enable_restate_chat_memory_when_render_summary": true,
+  "enable_retry_after_content_loop": true,
+  "enable_retry_after_reasoning_loop": true,
+  "enhanced_command_ast_check_2605": true,
+  "repeated_toolcall_interrupt_count": 8,
+  "repeated_toolcall_override_count": 5,
+  "run_command_output_char_count": 5000,
+  "save_toolcall_result_config": {
+   "RunCommand": {
+    "enable": true,
+    "threshold": 30000
+   },
+   "Shell": {
+    "enable": true,
+    "threshold": 30000
+   },
+   "WebFetch": {
+    "enable": true,
+    "threshold": 10000
+   },
+   "run_mcp": {
+    "enable": true,
+    "threshold": 10000
+   }
+  },
+  "stop_duplicated_tool_calls": true,
+  "todo_write_allow_partial_input": true,
+  "v2_detect_edit_file_linter_error": true,
+  "v2_edit_file_linter_error_sleep_time": 2,
+  "v2_max_toolcall_chars": 20000,
+  "v2_read_old_linter_error_enabled": true,
+  "v2_search_codebase_use_opt_logic": true,
+  "v3_async_compaction_token_limit_ratio": 0.8,
+  "v3_compaction_token_limit_ratio": 1,
+  "v3_disable_nfc_dummy_tool": true,
+  "v3_enable_ask_user_question_tool": true,
+  "v3_enable_file_diff_resolver_v2": true,
+  "v3_enable_multi_edit_tool": false,
+  "v3_enable_skill_tool": true,
+  "v3_enable_web_fetch_tool": true,
+  "v3_glob_enable_no_ignore": true,
+  "v3_grep_enable_hidden": true,
+  "v3_grep_max_columns": 500,
+  "v3_grep_max_result_chars": 20000,
+  "v3_grep_post_sort": true,
+  "v3_ls_max_result_chars": 20000,
+  "v3_micro_compact_config": {
+   "compressor": "adaptive_micro",
+   "gap_min_save_token_ratio": 1e-7,
+   "gap_new_session_keep_rounds": 1,
+   "gap_threshold_minutes": 60,
+   "gap_trigger_token_ratio": 0.5,
+   "supported_tools": [
+    "Read",
+    "Write",
+    "DeleteFile",
+    "LS",
+    "Glob",
+    "SearchCodebase",
+    "Grep",
+    "SearchReplace",
+    "RunCommand",
+    "CheckCommandStatus",
+    "WebSearch",
+    "GetDiagnostics",
+    "OpenPreview",
+    "TodoWrite",
+    "WebFetch",
+    "Edit",
+    "MultiEdit"
+   ],
+   "token_ratio_min_save_ratio": 0.35,
+   "token_ratio_trigger_ratio": 0.8,
+   "triggers": [
+    "token_ratio",
+    "gap"
+   ]
+  },
+  "v3_padding_line_num_before_line_content": false,
+  "v3_passive_compaction_user_perceptible": true,
+  "v3_read_dedup_enabled": true,
+  "v3_read_enable_truncation": false,
+  "v3_read_max_content_byte_size": 65536,
+  "v3_replace_edit_tools_by_edit_file_update": false,
+  "v3_snippet_content_max_char_count": 20000,
+  "v3_solo_coder_compaction_restore_reading_nums": 0,
+  "v3_solo_coder_cumulative_compaction_strategy": "compact_with_separate_model"
+ },
+ "max_turn": 70,
+ "prompt_max_tokens": 100000,
+ "max_tokens": 16000,
+ "multimodal": true
+}

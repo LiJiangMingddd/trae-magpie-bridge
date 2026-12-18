@@ -1,0 +1,16 @@
+import fs from 'node:fs';
+const base = new URL('../logs/exchanges/', import.meta.url);
+const j = JSON.parse(fs.readFileSync(base + '00007.req.dec.json', 'utf8'));
+console.log('available_tool_list[0..3]:', JSON.stringify(j.available_tool_list.slice(0, 4), null, 1).slice(0, 1500));
+console.log('mcp_tool_list[0] keys:', Object.keys(j.mcp_tool_list[0] || {}), 'tools[0]:', JSON.stringify(j.mcp_tool_list[0]?.tools?.[0]).slice(0, 500));
+console.log('mcp_tool_name:', JSON.stringify(j.mcp_tool_name).slice(0, 500));
+console.log('render_context keys:', Object.keys(j.render_context || {}));
+console.log('references:', JSON.stringify(j.render_context?.references).slice(0, 1500));
+console.log('variables (first 3000):', String(j.render_context?.variables).slice(0, 3000));
+console.log('skill_list:', JSON.stringify(j.skill_list).slice(0, 800));
+console.log('extra_config:', JSON.stringify(j.extra_config));
+console.log('cached_tool_groups:', JSON.stringify(j.cached_tool_groups)?.slice(0, 500));
+console.log('user_input:', JSON.stringify(j.user_input).slice(0, 600));
+console.log('\n--- 00009 commit req ---');
+const c = JSON.parse(fs.readFileSync(base + '00009.req.dec.json', 'utf8'));
+console.log(JSON.stringify(c, null, 1).slice(0, 2500));
