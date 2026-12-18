@@ -206,10 +206,55 @@ function normalizeTools(tools) {
   return out.length ? out : undefined;
 }
 
+const EFFORT_ALIASES = {
+  none: 'none',
+  off: 'none',
+  minimal: 'minimal',
+  light: 'low',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'xhigh',
+  extra_high: 'xhigh',
+  max: 'max',
+  ultra: 'max',
+};
+
+const EFFORT_DIRECTIVES = {
+  none: 'Answer directly and concisely. Do not add extra deliberation or commentary unless the task requires it.',
+  minimal: 'Think briefly, then answer directly and concisely. Skip exhaustive analysis and unnecessary detail.',
+  low: 'Think briefly, then answer directly and concisely. Skip exhaustive analysis and unnecessary detail.',
+  medium: 'Analyze the request briefly, then give a clear, accurate answer. Check the important constraints and edge cases.',
+  high: 'Before answering, carefully understand the task and all constraints, reason through the key steps, consider edge cases and alternatives, and verify the result against the request before giving your final answer.',
+  xhigh: 'Work through the task thoroughly: restate the goal and constraints to yourself, plan the solution, examine alternatives and edge cases, reason step by step, and verify every requirement before giving your final answer.',
+  max: 'Work through the task thoroughly and methodically. Restate the goal and constraints to yourself, plan the solution, consider alternatives and edge cases, reason step by step, and verify the result against every requirement before giving your final answer. Take extra care with correctness; do not rush.',
+};
+
+function normalizeEffort(value) {
+  if (typeof value !== 'string') return undefined;
+  return EFFORT_ALIASES[value.trim().toLowerCase()];
+}
+
+function effortDirective(level) {
+  const text = EFFORT_DIRECTIVES[level];
+  if (!text) return undefined;
+  return `<reasoning_effort level="${level}">\n${text}\n</reasoning_effort>`;
+}
+
 function buildChatBody(chat, req, session) {
   const model = String(chat.model || 'qwen-3.6-plus').trim();
+  const messages = normalizeMessages(chat.messages);
+  const effortRaw = chat.reasoning_effort ?? chat.reasoningEffort ?? (chat.reasoning && typeof chat.reasoning === 'object' ? chat.reasoning.effort : undefined);
+  const directive = effortDirective(normalizeEffort(effortRaw));
+  if (directive) {
+    if (messages[0] && messages[0].role === 'system' && messages[0].content && messages[0].content[0]) {
+      messages[0].content[0].text = `${messages[0].content[0].text}\n\n${directive}`;
+    } else {
+      messages.unshift({ role: 'system', content: [{ type: 'text', text: directive }] });
+    }
+  }
   const body = {
-    messages: normalizeMessages(chat.messages),
+    messages,
     function: CHAT_FUNCTION,
     config_name: model,
     model,

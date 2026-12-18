@@ -2,5 +2,6 @@
   "baseURL": "http://127.0.0.1:3425/v1",
   "apiKey": "magpie-trae-idea",
   "model": "group/all-deepseek-v4.1-flash",
-  "contextWindow": 1000000
+  "contextWindow": 1000000,
+  "agentEffort": "high"
 }

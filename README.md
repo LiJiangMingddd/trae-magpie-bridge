@@ -120,6 +120,20 @@ magpie codex    trae-idea/glm-5.1
 #   base_url = http://127.0.0.1:3425/v1 , api_key = magpie , model = trae-idea/<模型名>
 ```
 
+### 思考强度（reasoning effort）说明
+
+Trae IDEA 插件通道的 `llm_utils_chat` **没有原生 thinking budget / `reasoning_effort_config.options`**
+（IDEA 1.7.0.10 模型表里只有 Doubao-Seed-Code 标了 `support_thinking:false`，插件 jar 也没有 reasoning_effort 字段），
+直接给上游发 `reasoning_effort` 会被忽略。因此 Magpie 里选 `low/high/max` 等档位时，
+`trae-idea-provider.mjs` 会把 Magpie 传入的 `reasoning_effort` 转成系统指令注入到请求 messages 开头（确定性提示词脚手架，不改用户原文）：
+
+- `none/minimal/low`：简洁直接作答，减少展开；
+- `medium`：简要分析 + 检查关键约束；
+- `high`：理解任务与约束 → 分步推理 → 边界情况 → 自检；
+- `xhigh/max`（含 Codex 的 `ultra`）：完整 plan + 备选/边界 + 逐步验证，强调不要赶。
+
+这是**提示词级模拟**（会真实影响模型行为倾向和输出长度），不是上游原生 thinking budget；对本身强制推理的模型，低档仍可能输出 reasoning_content。
+
 ### 17 个模型与上下文窗口（实测，不扣积分的 IDEA 插件身份）
 
 模型表来自 IDEA 插件当前账号的 `/api/ide/v1/batch_get_detail_param`（`chat_v3` + `chat` 两张表）。
@@ -239,9 +253,16 @@ magpie trae-idea group/all-deepseek-v4.1-flash
 
 - 配置文件 `~/.trae-magpie-bridge/config.json`（由 `magpie trae-idea <model>` 写入）：
   `{ "baseURL": "http://127.0.0.1:3425/v1", "apiKey": "magpie-trae-idea", "model": "group/all-deepseek-v4.1-flash" }`
-  可选字段 `"contextWindow": 1000000` 覆盖上下文窗口（默认 1000000）。
+  可选字段 `"contextWindow": 1000000` 覆盖上下文窗口（默认 1000000）；
+  `"agentEffort": "high"` 控制 Builder 调 Magpie 时的 `reasoning_effort`（默认 `high`，可选 `none/minimal/low/medium/high/xhigh/max`）。
 - 环境变量优先级高于配置文件：`MAGPIE_BASE`、`MAGPIE_KEY`、`MAGPIE_MODEL`、`BRIDGE_PORT`（默认 8787）、
-  `TRAE_IDEA_CONTEXT_WINDOW`（默认 1000000，写入模型表与 `model_config.prompt_max_tokens` 的窗口值）。
+  `TRAE_IDEA_CONTEXT_WINDOW`（默认 1000000，写入模型表与 `model_config.prompt_max_tokens` 的窗口值）、
+  `TRAE_AGENT_EFFORT`（默认 `high`）。
+- Builder with MCP 的思考强度触发方式（IDEA 插件 UI 本身没有档位选择器）：
+  - 消息里显式写 `[effort:max]` 或 `/effort low`；
+  - 含 `深入思考/仔细思考/深度思考/深入分析/仔细分析/ultrathink/think hard` → `max`；
+  - 含 `简单回答/简要回答/简短回答/直接回答/一句话回答/low effort/quick answer/be brief` → `low`；
+  - 其余用 `agentEffort` 默认值。桥接会把 `reasoning_effort` 透传给 Magpie 路由组（`group/all-deepseek-v4.1-flash` 成员支持真实档位）。
 - 换模型：`magpie trae-idea <provider/model 或 group/...>` 后重启桥接服务（IDEA 不用重启）。
 - 请求头会带 `x-magpie-caller-agent: trae-idea`，Magpie 用量统计里归到 `trae-idea`。
 
@@ -276,6 +297,8 @@ magpie trae-idea group/all-deepseek-v4.1-flash
 | 上游返回 `4026 context length exceeded` | 超过该模型的真实窗口：按 README「17 个模型与上下文窗口」表核对；不同模型上限不同（如 Doubao/Kimi-K2 约 240K，qwen-3.5 约 870K），不要把单个模型的窗口套给所有模型 |
 | 插件自动升级后 IDEA 不再走桥接 / boot_config 的 domain 变回 `https://a0ai.marscode.cn` | 插件升级替换了 `codeverse-common-*.jar`，需对新 jar 重新执行 `PatchBootConfig` 并重新改 boot_config（见「安装步骤」） |
 | 改了 `static-models.json` 后 `/v1/models` 还是旧 context | Magpie 网关进程会缓存插件模型：重启 Magpie 进程（`magpie.exe gui agents`），或重新加载插件后再 `magpie provider models trae-idea all` |
+| Magpie 里选了 `trae-idea` 的思考强度但感觉没差别 | Trae IDEA 上游没有原生 `reasoning_effort`（发了也会被忽略），档位由 provider 转成提示词脚手架模拟；低档对强制推理模型仍可能输出 reasoning。要原生 thinking budget 只能换 Trae CN/SOLO 身份（走积分体系，不推荐） |
+| Builder with MCP 怎么调思考强度 | 在 `~/.trae-magpie-bridge/config.json` 设 `agentEffort`（或环境变量 `TRAE_AGENT_EFFORT`），或在消息里写 `[effort:max]` / 关键词；桥接会把 `reasoning_effort` 传给 Magpie 路由组 |
 | 桥接重启后旧对话提示状态丢失 | 桥接状态在内存/`data/state.json`，重启后请新开对话 |
 | `magpie plugin login trae-idea` 卡住 | keyless 方法在 CLI 下没有交互提示，直接写 `plugin-auth.json` 或在 Magpie 界面点登录 |
 

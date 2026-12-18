@@ -26,6 +26,19 @@ const MAGPIE_BASE = (process.env.MAGPIE_BASE || agentConfig.baseURL || 'http://1
 const MAGPIE_KEY = process.env.MAGPIE_KEY || agentConfig.apiKey || 'magpie';
 const MAGPIE_MODEL = process.env.MAGPIE_MODEL || agentConfig.model || 'group/all-deepseek-v4.1-flash';
 const CONTEXT_WINDOW = Number(process.env.TRAE_IDEA_CONTEXT_WINDOW || agentConfig.contextWindow || 1000000);
+const EFFORT_LEVELS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const AGENT_EFFORT = (() => {
+  const v = String(process.env.TRAE_AGENT_EFFORT || agentConfig.agentEffort || 'high').trim().toLowerCase();
+  return EFFORT_LEVELS.has(v) ? v : 'high';
+})();
+function resolveTurnEffort(text) {
+  const s = String(text || '');
+  const m = s.match(/\[effort:(none|minimal|low|medium|high|xhigh|max)\]|\/effort\s+(none|minimal|low|medium|high|xhigh|max)/i);
+  if (m) return (m[1] || m[2]).toLowerCase();
+  if (/ultrathink|think harder|think hard|深入思考|仔细思考|深度思考|深入分析|仔细分析/i.test(s)) return 'max';
+  if (/简单回答|简要回答|简短回答|直接回答|一句话回答|low effort|quick answer|be brief/i.test(s)) return 'low';
+  return AGENT_EFFORT;
+}
 
 const AGENT_TYPE = 'builder_with_mcp_v3';
 const AGENT_ID = 'builder_with_mcp_v3';
@@ -138,13 +151,14 @@ function toMagpieMessages(task, conv) {
   return out;
 }
 
-async function callMagpieStream(messages, tools, handlers) {
+async function callMagpieStream(messages, tools, handlers, effort) {
   const body = {
     model: MAGPIE_MODEL,
     messages,
     stream: true,
     stream_options: { include_usage: true },
   };
+  if (effort && EFFORT_LEVELS.has(effort)) body.reasoning_effort = effort;
   if (tools && tools.length) {
     body.tools = tools;
     body.tool_choice = 'auto';
@@ -428,7 +442,7 @@ async function runAgentTurn({ task, conv, sse }) {
         if (!firstToken) firstToken = Date.now() - start;
         sse.send('thought', thoughtEvent(task, { thought: chunk }));
       },
-    });
+    }, task.effort || AGENT_EFFORT);
   } catch (e) {
     console.error('magpie error:', e.message);
     sse.send('thought', thoughtEvent(task, { thought: `\n\n[Magpie 网关错误] ${e.message}` }));
@@ -507,11 +521,12 @@ async function handleCreate(req, res, dec, exchangeId) {
     modelName: dec.model_name || dec.config_name || '',
     workspaceFolder: vars.workspace_folder || vars.workspace_path || '',
     mcpToolList: dec.mcp_tool_list || [],
+    effort: resolveTurnEffort(userText),
     createdAt: Date.now(),
   };
   state.tasks[taskId] = task;
   saveState();
-  console.log(`[${exchangeId}] create_agent_task task=${taskId} conv=${convId} user=${JSON.stringify(userText.slice(0, 80))} mcp=${(dec.mcp_tool_list || []).length}`);
+  console.log(`[${exchangeId}] create_agent_task task=${taskId} conv=${convId} effort=${task.effort} user=${JSON.stringify(userText.slice(0, 80))} mcp=${(dec.mcp_tool_list || []).length}`);
   const sse = createSse(res);
   sse.send('task_created', { task_id: taskId, agent_run_id: agentRunId });
   const mc = JSON.parse(JSON.stringify(modelConfigTemplate));
@@ -714,5 +729,5 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 0;
 server.headersTimeout = 0;
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`agent-bridge listening 127.0.0.1:${PORT} -> https://${UPSTREAM_HOST}; agent -> ${MAGPIE_BASE} (${MAGPIE_MODEL})`);
+  console.log(`agent-bridge listening 127.0.0.1:${PORT} -> https://${UPSTREAM_HOST}; agent -> ${MAGPIE_BASE} (${MAGPIE_MODEL}, effort=${AGENT_EFFORT})`);
 });
