@@ -107,6 +107,72 @@ function parseJsonSafe(s, fallback = {}) {
   }
 }
 
+function ideaAuthHeaders(reqHeaders) {
+  const headers = { 'content-type': 'application/json', accept: 'application/json' };
+  for (const k of ['x-ide-token', 'x-app-id', 'x-app-version', 'x-ide-version', 'x-ide-version-code', 'x-app-version-code', 'x-plugin-channel', 'x-device-id', 'x-ide-version-type', 'request-traffic-type', 'user-agent']) {
+    if (reqHeaders && reqHeaders[k]) headers[k] = reqHeaders[k];
+  }
+  if (!headers['x-ide-token']) {
+    try {
+      const s = JSON.parse(fs.readFileSync(IDEA_SESSION_FILE, 'utf8'));
+      if (s && s.token) {
+        headers['x-ide-token'] = s.token;
+        headers['x-app-id'] ||= s.appId;
+        headers['x-app-version'] ||= s.appVersion;
+        headers['x-ide-version'] ||= s.ideVersion;
+        headers['x-ide-version-code'] ||= s.ideVersionCode;
+        headers['x-app-version-code'] ||= s.appVersionCode;
+        headers['x-plugin-channel'] ||= s.pluginChannel;
+        headers['x-device-id'] ||= s.deviceId;
+        headers['x-ide-version-type'] ||= s.ideVersionType;
+        headers['request-traffic-type'] ||= s.trafficType;
+      }
+    } catch {}
+  }
+  if (!headers['x-ide-token']) {
+    try {
+      const authFile = path.join(process.env.USERPROFILE || process.env.HOME || '', '.config', 'magpie', 'plugin-auth.json');
+      const auth = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+      const entry = Object.entries(auth).find(([k, v]) => /^trae-cn#/.test(k) && v && v.access);
+      if (entry) headers['x-ide-token'] = entry[1].access;
+    } catch {}
+  }
+  headers['x-app-id'] ||= 'a4c6c500-6846-45b6-94f6-1b231eb53742';
+  headers['x-app-version'] ||= 'default';
+  headers['x-ide-version'] ||= '1.7.0.10';
+  headers['x-ide-version-code'] ||= '1007000010';
+  headers['x-app-version-code'] ||= '1007000010';
+  headers['x-plugin-channel'] ||= 'jetbrain';
+  headers['x-device-id'] ||= '0';
+  headers['x-ide-version-type'] ||= 'stable';
+  headers['request-traffic-type'] ||= 'prod';
+  headers['user-agent'] ||= 'TraeClient/TTNet';
+  return headers;
+}
+
+async function resolveIdeaImageDataUrl(imageId, reqHeaders) {
+  if (!imageId || typeof imageId !== 'string') return null;
+  if (/^data:image\//i.test(imageId)) return imageId;
+  if (/^https?:\/\//i.test(imageId)) {
+    const ir = await fetch(imageId);
+    if (!ir.ok) throw new Error(`image download HTTP ${ir.status}`);
+    const buf = Buffer.from(await ir.arrayBuffer());
+    const ct = (ir.headers.get('content-type') || 'image/png').split(';')[0].trim() || 'image/png';
+    return `data:${ct};base64,${buf.toString('base64')}`;
+  }
+  const headers = ideaAuthHeaders(reqHeaders);
+  const r = await fetch(`https://${UPSTREAM_HOST}/api/ide/v1/get_resource_url`, { method: 'POST', headers, body: JSON.stringify({ uri_list: [imageId] }) });
+  if (!r.ok) throw new Error(`get_resource_url HTTP ${r.status}`);
+  const j = await r.json();
+  const url = j && j.url_map && j.url_map[imageId];
+  if (!url) throw new Error('get_resource_url returned no url');
+  const ir = await fetch(url);
+  if (!ir.ok) throw new Error(`image download HTTP ${ir.status}`);
+  const buf = Buffer.from(await ir.arrayBuffer());
+  const ct = (ir.headers.get('content-type') || 'image/png').split(';')[0].trim() || 'image/png';
+  return `data:${ct};base64,${buf.toString('base64')}`;
+}
+
 function buildSystemPrompt(task) {
   const ws = task.workspaceFolder || '';
   return [
@@ -501,13 +567,28 @@ async function handleCreate(req, res, dec, exchangeId) {
   const convId = dec.conversation_id || crypto.randomUUID();
   if (!state.conversations[convId]) state.conversations[convId] = { messages: [], createdAt: Date.now() };
   const conv = state.conversations[convId];
-  const userText = (dec.user_input && dec.user_input.messages ? dec.user_input.messages : [])
+  const inputParts = dec.user_input && dec.user_input.messages ? dec.user_input.messages : [];
+  const userText = inputParts
+    .filter((m) => !m || !m.type || m.type === 'text')
     .map((m) => m.text_content || m.text || '')
     .filter(Boolean)
     .join('\n');
+  const imageParts = inputParts.filter((m) => m && (m.type === 'image' || m.type === 'attachment'));
+  const imageBlocks = [];
+  for (const p of imageParts) {
+    const imageId = p.image_id || p.tos_oid || p.uri || p.imageId;
+    if (!imageId) continue;
+    try {
+      const dataUrl = await resolveIdeaImageDataUrl(imageId, req.headers);
+      if (dataUrl) imageBlocks.push({ type: 'image_url', image_url: { url: dataUrl } });
+    } catch (e) {
+      console.error(`[${exchangeId}] image resolve failed (${p.type || 'image'} ${imageId}): ${e.message}`);
+    }
+  }
+  const userContent = imageBlocks.length ? [...(userText ? [{ type: 'text', text: userText }] : []), ...imageBlocks] : userText;
   const inputId = dec.user_input && dec.user_input.id;
   if (!conv.lastInputId || conv.lastInputId !== inputId) {
-    conv.messages.push({ role: 'user', content: userText });
+    conv.messages.push({ role: 'user', content: userContent });
     conv.lastInputId = inputId;
   }
   const task = {
@@ -526,7 +607,7 @@ async function handleCreate(req, res, dec, exchangeId) {
   };
   state.tasks[taskId] = task;
   saveState();
-  console.log(`[${exchangeId}] create_agent_task task=${taskId} conv=${convId} effort=${task.effort} user=${JSON.stringify(userText.slice(0, 80))} mcp=${(dec.mcp_tool_list || []).length}`);
+  console.log(`[${exchangeId}] create_agent_task task=${taskId} conv=${convId} effort=${task.effort} images=${imageBlocks.length} user=${JSON.stringify(userText.slice(0, 80))} mcp=${(dec.mcp_tool_list || []).length}`);
   const sse = createSse(res);
   sse.send('task_created', { task_id: taskId, agent_run_id: agentRunId });
   const mc = JSON.parse(JSON.stringify(modelConfigTemplate));
@@ -537,7 +618,7 @@ async function handleCreate(req, res, dec, exchangeId) {
   sse.send('tool_cache_data', { agent_id: AGENT_ID, groups: [] });
   sse.send('agent_status', { agents: [{ agent_run_id: agentRunId, status: 'running', run_mode: 'foreground' }] });
   sse.send('context_usage', { items: [], environment_context_used: true });
-  sse.send('history', makeHistoryEvent(task, [rawUserMessage(userText)], { source: 'user_input', itemTokenUsage: 0 }));
+  sse.send('history', makeHistoryEvent(task, [rawUserMessage(userText || (imageBlocks.length ? '[图片]' : ''))], { source: 'user_input', itemTokenUsage: 0 }));
   await runAgentTurn({ task, conv, sse });
   sse.end();
   saveExchangeFiles(exchangeId, req, dec, sse.text());

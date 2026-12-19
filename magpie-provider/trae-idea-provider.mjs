@@ -142,6 +142,45 @@ function uuidOf(s) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
+function imageUrlOf(part) {
+  const v = part?.image_url ?? part?.imageUrl ?? part?.url;
+  if (typeof v === 'string') return v;
+  if (v && typeof v === 'object' && typeof v.url === 'string') return v.url;
+  if (part?.source && part.source.type === 'base64' && part.source.data) {
+    return `data:${part.source.media_type || 'image/png'};base64,${part.source.data}`;
+  }
+  return '';
+}
+
+function normalizeContent(content) {
+  if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : [];
+  if (!Array.isArray(content)) {
+    const s = content == null ? '' : String(content);
+    return s ? [{ type: 'text', text: s }] : [];
+  }
+  const out = [];
+  for (const p of content) {
+    if (typeof p === 'string') {
+      if (p) out.push({ type: 'text', text: p });
+      continue;
+    }
+    if (!p || typeof p !== 'object') continue;
+    const type = String(p.type || '').toLowerCase();
+    if (type === 'text' || type === 'input_text') {
+      const t = typeof p.text === 'string' ? p.text : '';
+      if (t) out.push({ type: 'text', text: t });
+      continue;
+    }
+    if (type === 'image_url' || type === 'input_image' || type === 'image') {
+      const url = imageUrlOf(p);
+      if (url) out.push({ type: 'image_url', image_url: { url } });
+      continue;
+    }
+    if (!type && typeof p.text === 'string' && p.text) out.push({ type: 'text', text: p.text });
+  }
+  return out;
+}
+
 const partText = (content) => {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return content == null ? '' : String(content);
@@ -158,12 +197,13 @@ function sessionIdOf(req, body) {
   return text ? uuidOf(`magpie-trae-first|${PROVIDER}|${text}`) : randomUUID();
 }
 
-function normalizeMessages(messages) {
+function normalizeMessages(messages, supportsImages = true) {
   const out = [];
   for (const m of messages || []) {
     if (!m || typeof m !== 'object') continue;
     const role = m.role === 'developer' ? 'system' : m.role;
-    let text = partText(m.content);
+    const content = normalizeContent(m.content);
+    const text = content.filter((c) => c.type === 'text').map((c) => c.text).join('');
     if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
       const calls = [];
       for (const c of m.tool_calls) {
@@ -180,15 +220,26 @@ function normalizeMessages(messages) {
       out.push({ role: 'tool', tool_call_id: String(m.tool_call_id ?? ''), content: [{ type: 'text', text: text || '(no output)' }] });
       continue;
     }
-    if (!text) continue;
-    out.push({ role: role === 'system' ? 'system' : 'user', content: [{ type: 'text', text }] });
+    let blocks = role === 'system' ? content.filter((c) => c.type === 'text') : content;
+    if (!supportsImages && role !== 'system') {
+      const hadImage = blocks.some((c) => c.type === 'image_url');
+      blocks = blocks.filter((c) => c.type === 'text');
+      if (!blocks.length && hadImage) blocks = [{ type: 'text', text: '[User attached an image; this model does not accept image input.]' }];
+    }
+    if (!blocks.length) continue;
+    out.push({ role: role === 'system' ? 'system' : 'user', content: blocks });
   }
   // Trae takes no two messages of one role in a row (tool results aside).
   const merged = [];
   for (const m of out) {
     const last = merged[merged.length - 1];
     if (last && last.role === m.role && m.role !== 'tool' && m.role !== 'assistant') {
-      last.content[0].text = `${last.content[0].text}\n\n${m.content[0].text}`;
+      const allText = [...last.content, ...m.content].every((c) => c.type === 'text');
+      if (allText) {
+        last.content = [{ type: 'text', text: `${last.content.map((c) => c.text).join('')}\n\n${m.content.map((c) => c.text).join('')}` }];
+      } else {
+        last.content = [...last.content, ...m.content];
+      }
     } else merged.push(m);
   }
   return merged;
@@ -243,7 +294,9 @@ function effortDirective(level) {
 
 function buildChatBody(chat, req, session) {
   const model = String(chat.model || 'qwen-3.6-plus').trim();
-  const messages = normalizeMessages(chat.messages);
+  const modelInfo = STATIC_MODELS.find((m) => m.id === model);
+  const supportsImages = modelInfo ? modelInfo.images === true : true;
+  const messages = normalizeMessages(chat.messages, supportsImages);
   const effortRaw = chat.reasoning_effort ?? chat.reasoningEffort ?? (chat.reasoning && typeof chat.reasoning === 'object' ? chat.reasoning.effort : undefined);
   const directive = effortDirective(normalizeEffort(effortRaw));
   if (directive) {

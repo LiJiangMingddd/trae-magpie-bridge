@@ -134,6 +134,13 @@ Trae IDEA 插件通道的 `llm_utils_chat` **没有原生 thinking budget / `rea
 
 这是**提示词级模拟**（会真实影响模型行为倾向和输出长度），不是上游原生 thinking budget；对本身强制推理的模型，低档仍可能输出 reasoning_content。
 
+多模态：provider 会保留 OpenAI 格式的 `image_url` 内容块（`image_url: {url: "data:image/...;base64,..."}` 或 http URL），
+按 Trae 的 `content: [{type:'text'}, {type:'image_url', image_url:{url}}]` 格式转发给 `llm_utils_chat`；
+`static-models.json` 中 `images: true` 的模型（qwen-3.6-plus、qwen-3.5、glm-5v-turbo、kimi-k2.6、Doubao 系列）可接收图片。
+纯文本模型（`images: false`，如 DeepSeek-V4-Flash/Pro、glm-5.1 等）不会把图片透传给 Trae：
+交由 Magpie 自带的多模态链路（`visionModel` / `vision-cache.jsonl` 图片描述缓存）做安全替代；provider 侧也会丢弃
+`images: false` 模型的 `image_url` 块作为兜底，避免上游报错。
+
 ### 17 个模型与上下文窗口（实测，不扣积分的 IDEA 插件身份）
 
 模型表来自 IDEA 插件当前账号的 `/api/ide/v1/batch_get_detail_param`（`chat_v3` + `chat` 两张表）。
@@ -265,6 +272,11 @@ magpie trae-idea group/all-deepseek-v4.1-flash
   - 其余用 `agentEffort` 默认值。桥接会把 `reasoning_effort` 透传给 Magpie 路由组（`group/all-deepseek-v4.1-flash` 成员支持真实档位）。
 - 换模型：`magpie trae-idea <provider/model 或 group/...>` 后重启桥接服务（IDEA 不用重启）。
 - 请求头会带 `x-magpie-caller-agent: trae-idea`，Magpie 用量统计里归到 `trae-idea`。
+- 多模态（插件原生上传）：IDEA 面板里粘贴/上传图片时，插件会走原生 `/api/ide/v1/get_resource_upload_token`、
+  `get_resource_url`、`check_content` 流程（桥接原样转发），发送消息时 `create_agent_task.user_input.messages`
+  里带 `{type:"image", image_id:"tos-..."}`。桥接会调用上游 `get_resource_url`（无 `biz_type`，取可下载的 byteimg 签名地址）
+  下载图片并转成 base64 `data:` URL，以 OpenAI `image_url` 内容块传给 Magpie；桥接日志会显示 `images=1`。
+  多轮对话的图片会随历史消息一并发送，后续追问无需重复上传。
 
 ### 验证
 
@@ -299,6 +311,8 @@ magpie trae-idea group/all-deepseek-v4.1-flash
 | 改了 `static-models.json` 后 `/v1/models` 还是旧 context | Magpie 网关进程会缓存插件模型：重启 Magpie 进程（`magpie.exe gui agents`），或重新加载插件后再 `magpie provider models trae-idea all` |
 | Magpie 里选了 `trae-idea` 的思考强度但感觉没差别 | Trae IDEA 上游没有原生 `reasoning_effort`（发了也会被忽略），档位由 provider 转成提示词脚手架模拟；低档对强制推理模型仍可能输出 reasoning。要原生 thinking budget 只能换 Trae CN/SOLO 身份（走积分体系，不推荐） |
 | Builder with MCP 怎么调思考强度 | 在 `~/.trae-magpie-bridge/config.json` 设 `agentEffort`（或环境变量 `TRAE_AGENT_EFFORT`），或在消息里写 `[effort:max]` / 关键词；桥接会把 `reasoning_effort` 传给 Magpie 路由组 |
+| 在 IDEA 里上传/粘贴图片后模型看不到图片 | 确认桥接是新版（日志 `images=1`），且当前 Magpie 路由模型支持图片输入；桥接会把插件原生上传的 `image_id` 转成 base64 `image_url` 发给 Magpie。若仍失败看 `logs/bridge.err.log` 是否 `get_resource_url` 401/下载失败 |
+| 纯文本模型（不支持多模态）收到图片怎么办 | 走 Magpie 自带多模态链路：由 `visionModel` 先生成图片描述并缓存到 `vision-cache.jsonl`，再把文字交给纯文本模型；`trae-idea` provider 对 `images: false` 的模型会丢弃 `image_url` 块作为安全兜底，不会把图片硬发给上游 |
 | 桥接重启后旧对话提示状态丢失 | 桥接状态在内存/`data/state.json`，重启后请新开对话 |
 | `magpie plugin login trae-idea` 卡住 | keyless 方法在 CLI 下没有交互提示，直接写 `plugin-auth.json` 或在 Magpie 界面点登录 |
 
