@@ -292,20 +292,31 @@ function effortDirective(level) {
   return `<reasoning_effort level="${level}">\n${text}\n</reasoning_effort>`;
 }
 
-function buildChatBody(chat, req, session) {
+const WATCHDOG_CHARS = Number(process.env.TRAE_IDEA_REASONING_WATCHDOG_CHARS || 20000);
+const WATCHDOG_NUDGE = '<reasoning_watchdog>\nYou have already spent a long time thinking without producing any output. Stop reasoning now. Do not continue analyzing, designing or re-checking. Immediately produce the final response: call the required tool with complete arguments, or output the final answer directly.\n</reasoning_watchdog>';
+const WATCHDOG_NUDGE_STRONG = '<reasoning_watchdog>\nStop. Do not think any further. Your next tokens must be the final answer or a tool call, with no additional analysis.\n</reasoning_watchdog>';
+
+function appendSystem(messages, text) {
+  if (!text) return messages;
+  const out = messages.map((m) => ({ ...m, content: Array.isArray(m.content) ? m.content.map((c) => ({ ...c })) : m.content }));
+  const sys = out.find((m) => m.role === 'system');
+  if (sys && Array.isArray(sys.content) && sys.content[0] && sys.content[0].type === 'text') {
+    sys.content[0].text = `${sys.content[0].text}\n\n${text}`;
+  } else {
+    out.unshift({ role: 'system', content: [{ type: 'text', text }] });
+  }
+  return out;
+}
+
+function buildChatBody(chat, req, session, nudge) {
   const model = String(chat.model || 'qwen-3.6-plus').trim();
   const modelInfo = STATIC_MODELS.find((m) => m.id === model);
   const supportsImages = modelInfo ? modelInfo.images === true : true;
-  const messages = normalizeMessages(chat.messages, supportsImages);
+  let messages = normalizeMessages(chat.messages, supportsImages);
   const effortRaw = chat.reasoning_effort ?? chat.reasoningEffort ?? (chat.reasoning && typeof chat.reasoning === 'object' ? chat.reasoning.effort : undefined);
   const directive = effortDirective(normalizeEffort(effortRaw));
-  if (directive) {
-    if (messages[0] && messages[0].role === 'system' && messages[0].content && messages[0].content[0]) {
-      messages[0].content[0].text = `${messages[0].content[0].text}\n\n${directive}`;
-    } else {
-      messages.unshift({ role: 'system', content: [{ type: 'text', text: directive }] });
-    }
-  }
+  if (directive) messages = appendSystem(messages, directive);
+  if (nudge) messages = appendSystem(messages, nudge);
   const body = {
     messages,
     function: CHAT_FUNCTION,
@@ -415,7 +426,7 @@ function parseEvent(ev) {
   return { event: name, data: ev.data };
 }
 
-function streamOpenAi(upstream, { id, model, created, includeUsage }) {
+function streamOpenAi(upstream, { id, model, created, includeUsage, onRetry }) {
   const decoder = new SoloDecoder();
   const td = new TextDecoder();
   const thoughts = new Thoughts();
@@ -428,6 +439,7 @@ function streamOpenAi(upstream, { id, model, created, includeUsage }) {
       const sendDone = () => { if (!closed) { try { controller.enqueue(enc.encode('data: [DONE]\n\n')); } catch { closed = true; } } };
       const chunk = (delta, finishReason) => send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: delta || {}, finish_reason: finishReason ?? null }] });
       let sawToolCall = false, lastFinish = '', usage, failed = false;
+      let watchdogFired = false, sawContent = false;
       const emit = (events) => {
         for (const rawEv of events) {
           const ev = parseEvent(rawEv);
@@ -451,9 +463,18 @@ function streamOpenAi(upstream, { id, model, created, includeUsage }) {
           const reasoning = typeof d.reasoning_content === 'string' ? d.reasoning_content : '';
           const calls = toolCallsOf(d);
           if (calls.length) sawToolCall = true;
+          if (content) sawContent = true;
           const delta = {};
           if (content) delta.content = content;
-          if (reasoning) { const r = thoughts.add(reasoning); if (r) delta.reasoning_content = r; }
+          if (reasoning) {
+            const r = thoughts.add(reasoning);
+            if (r) delta.reasoning_content = r;
+            if (!watchdogFired && !sawContent && !sawToolCall && WATCHDOG_CHARS > 0 && thoughts.all.length >= WATCHDOG_CHARS) {
+              watchdogFired = true;
+              reader?.cancel().catch(() => {});
+              break;
+            }
+          }
           if (calls.length) delta.tool_calls = calls;
           if (Object.keys(delta).length) chunk(delta);
           if (d.code && !content && !reasoning && !calls.length) { failed = true; send({ error: { message: d.message || `Trae error ${d.code}`, type: 'api_error', code: d.code } }); }
@@ -464,15 +485,32 @@ function streamOpenAi(upstream, { id, model, created, includeUsage }) {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          if (closed) break;
+          if (closed || watchdogFired) break;
           emit(decoder.push(td.decode(value, { stream: true })));
-          if (failed) break;
+          if (failed || watchdogFired) break;
         }
-        if (!failed && !closed) emit(decoder.end());
+        if (!failed && !watchdogFired && !closed) emit(decoder.end());
       } catch (e) {
-        if (!closed) { failed = true; send({ error: { message: e?.message ?? String(e), type: 'api_error' } }); }
+        if (!closed && !watchdogFired) { failed = true; send({ error: { message: e?.message ?? String(e), type: 'api_error' } }); }
       }
-      if (!failed) {
+      if (watchdogFired && !failed && !sawContent && !sawToolCall && onRetry && !closed) {
+        let retryBody = null;
+        try { retryBody = await onRetry(); } catch {}
+        if (retryBody) {
+          const r2 = streamOpenAi(retryBody, { id, model, created, includeUsage, onRetry: null });
+          const rd = r2.getReader();
+          let got = false;
+          for (;;) {
+            const { done, value } = await rd.read();
+            if (done) break;
+            if (closed) break;
+            try { controller.enqueue(value); } catch { closed = true; break; }
+          }
+          if (!closed) { try { controller.close(); } catch {} }
+          return;
+        }
+      }
+      if (!failed && !watchdogFired) {
         chunk({}, sawToolCall ? 'tool_calls' : lastFinish || 'stop');
         if (includeUsage && usage) send({ id, object: 'chat.completion.chunk', created, model, choices: [], usage });
       }
@@ -546,6 +584,19 @@ export const TraeIdeaProvider = async () => ({
           }
           const id = `chatcmpl-${Date.now()}${Math.floor(Math.random() * 1000)}`;
           const created = Math.floor(Date.now() / 1000);
+          const startUpstream = async (nudge, signal) => {
+            const b = buildChatBody(chat, req, session, nudge);
+            const e = encryptBody(JSON.stringify(b));
+            const h = headersFor(session, true);
+            h['x-request-pin'] = e.requestPin;
+            h['x-requested-at'] = e.requestedAt;
+            const r = await fetch(`${BASE}/api/agent/v3/llm_utils_chat`, { method: 'POST', headers: h, body: e.bodyBase64, ...(signal ? { signal } : {}) });
+            if (!r.ok) {
+              const t = await r.text().catch(() => '');
+              throw new Error(`Trae HTTP ${r.status}: ${t.slice(0, 200)}`);
+            }
+            return r;
+          };
           if (!wantsStream) {
             const raw = await res.text();
             const dec = new SoloDecoder();
@@ -553,6 +604,7 @@ export const TraeIdeaProvider = async () => ({
             let content = '', reasoning = '', finish = 'stop', u;
             const toolCalls = [];
             const th = new Thoughts();
+            let emptyReasoning = false;
             for (const ev of events) {
               const d = ev.data;
               if (!d) continue;
@@ -569,13 +621,48 @@ export const TraeIdeaProvider = async () => ({
                 else { if (tc.id) hit.id = tc.id; if (tc.function?.name) hit.function.name = tc.function.name; hit.function.arguments += tc.function?.arguments ?? ''; }
               }
             }
+            if (!content && !toolCalls.length && reasoning.length >= WATCHDOG_CHARS) emptyReasoning = true;
+            if (emptyReasoning) {
+              try {
+                const r2 = await startUpstream(WATCHDOG_NUDGE_STRONG, init?.signal);
+                const raw2 = await r2.text();
+                const dec2 = new SoloDecoder();
+                const events2 = [...dec2.push(raw2), ...dec2.end()].map(parseEvent);
+                content = ''; reasoning = ''; finish = 'stop'; u = undefined; toolCalls.length = 0;
+                const th2 = new Thoughts();
+                for (const ev of events2) {
+                  const d = ev.data;
+                  if (!d) continue;
+                  if (ev.event === 'error') return jsonError(502, d.message || `Trae error ${d.code}`);
+                  if (d.usage) u = usageOf(d.usage);
+                  if (ev.event === 'token_usage' || ev.event === 'usage') u = usageOf(d);
+                  if (ev.event === 'done') { finish = d.finish_reason || finish; continue; }
+                  if (typeof d.response === 'string') content += d.response;
+                  if (typeof d.reasoning_content === 'string') { const r = th2.add(d.reasoning_content); if (r) reasoning += r; }
+                  for (const tc of toolCallsOf(d)) {
+                    const i = Number.isFinite(tc.index) ? tc.index : 0;
+                    const hit = toolCalls.find((x) => (x.index ?? 0) === i);
+                    if (!hit) toolCalls.push({ ...tc });
+                    else { if (tc.id) hit.id = tc.id; if (tc.function?.name) hit.function.name = tc.function.name; hit.function.arguments += tc.function?.arguments ?? ''; }
+                  }
+                }
+              } catch {}
+            }
             if (toolCalls.length) finish = 'tool_calls';
             const message = { role: 'assistant', content: content || (toolCalls.length ? null : '') };
             if (reasoning) message.reasoning_content = reasoning;
             if (toolCalls.length) message.tool_calls = toolCalls.map((c) => ({ ...(c.id ? { id: c.id } : {}), type: 'function', function: c.function }));
             return new Response(JSON.stringify({ id, object: 'chat.completion', created, model: chat.model || body.model, choices: [{ index: 0, message, finish_reason: finish }], ...(u ? { usage: u } : {}) }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
           }
-          return new Response(streamOpenAi(res.body, { id, model: chat.model || body.model, created, includeUsage }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
+          const onRetry = async () => {
+            try {
+              const r2 = await startUpstream(WATCHDOG_NUDGE_STRONG, init?.signal);
+              return r2.body;
+            } catch {
+              return null;
+            }
+          };
+          return new Response(streamOpenAi(res.body, { id, model: chat.model || body.model, created, includeUsage, onRetry }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
         },
       };
     },
