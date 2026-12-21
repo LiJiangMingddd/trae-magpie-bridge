@@ -6,5 +6,5 @@
   "main": "./trae-idea-provider.mjs",
   "files": ["trae-idea-provider.mjs", "lib"],
   "keywords": ["magpie", "magpie-plugin", "opencode-plugin", "trae", "idea"],
-  "license": "MIT"
+  "license": "LicenseRef-MITNC-1.0"
 }

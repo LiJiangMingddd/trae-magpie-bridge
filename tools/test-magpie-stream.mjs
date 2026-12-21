@@ -1,4 +1,4 @@
-﻿const res = await fetch('http://127.0.0.1:3425/v1/chat/completions', {
+const res = await fetch('http://127.0.0.1:3425/v1/chat/completions', {
   method: 'POST',
   headers: { 'content-type': 'application/json', authorization: 'Bearer magpie' },
   body: JSON.stringify({

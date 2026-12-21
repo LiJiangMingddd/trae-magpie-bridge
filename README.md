@@ -6,6 +6,8 @@
 > 使用本项目产生的任何后果（包括但不限于账号风控、封禁、数据丢失、费用损失）由使用者自行承担；请遵守所在地区法律法规及各服务条款。
 > 本项目不包含、不存储任何密钥、token 或账号凭据；所有凭据均在运行时从你本机已登录的客户端动态读取。
 > 如权利人认为本项目侵犯其权益，请通过 Issue 联系删除。
+>
+> **许可协议**：MITNC-1.0（MIT + NO CLAUDE License，SPDX：`LicenseRef-MITNC-1.0`）— 详见 [LICENSE](LICENSE)。
 
 把 **IntelliJ IDEA 的 TRAE 插件（com.marscode，v1.7.x，已验证 1.7.0.6 / 1.7.0.10）** 和 **Magpie 网关** 双向打通的两套东西：
 
@@ -325,6 +327,7 @@ magpie trae-idea group/all-deepseek-v4.1-flash
 
 ## 许可与免责声明
 
-- 仅供**个人学习、研究与技术交流**，**禁止商业用途**（Non-Commercial）。
-- 与字节跳动、Trae、MarsCode、JetBrains、Magpie 无任何关联；使用风险自负，请遵守相关服务条款与当地法律。
+- 本项目采用 **MITNC-1.0（MIT + NO CLAUDE License）**，SPDX：`LicenseRef-MITNC-1.0`，完整条款见 [LICENSE](LICENSE)。
+- 除 Anthropic, PBC 及其关联方、代表其行事的 Claude/Claude Code 等自动化系统外，任何个人或实体均可按 MIT 式条款自由使用、修改、分发（包括商业用途）；对 Anthropic 及其关联方不授予任何权利（详见 LICENSE 第 2 节）。
+- 本项目与字节跳动、Trae、MarsCode、JetBrains、Magpie 及其关联公司均无任何隶属或合作关系；使用风险自负，请遵守所在地区法律法规及各服务条款。
 - 本项目不提供任何账号或凭据，需使用你自己的合法账号登录。
