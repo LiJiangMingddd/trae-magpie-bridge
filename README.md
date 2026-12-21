@@ -143,6 +143,24 @@ Trae IDEA 插件通道的 `llm_utils_chat` **没有原生 thinking budget / `rea
 交由 Magpie 自带的多模态链路（`visionModel` / `vision-cache.jsonl` 图片描述缓存）做安全替代；provider 侧也会丢弃
 `images: false` 模型的 `image_url` 块作为兜底，避免上游报错。
 
+### 只有推理没有正文（reasoning-only）的自动续跑
+
+部分模型（如 `qwen-3.6-plus`）在复杂任务上会长时间只输出 `reasoning_content`：上游 `llm_utils_chat` 的思考/输出硬上限约 16K token，
+到达上限后会直接以 `stop` 结束流，但没有任何正文或工具调用。此时 provider 不会空回复：
+
+- 流式与非流式都会把已产生的 reasoning 作为 assistant 历史回传，再追加一条续跑提示重试同一请求，最多 `TRAE_IDEA_MAX_CONTINUATIONS` 次（默认 2）；
+- 续跑请求的 `max_tokens` 按次数翻倍（最高 64000），且不会带 `content: null` 的 assistant 消息（上游会报 `4001 param is invalid`）；
+- 续跑耗尽仍无正文/工具调用时，输出兜底说明文本并以 `finish_reason=stop` + `[DONE]` 正常收尾，
+  所有结束路径（正常、工具调用、续跑、报错、兜底）都会发 `finish_reason`，避免 OpenCode 报 `OpenAI Chat stream ended without finish_reason` 后反复重试；
+- 多轮对话默认保留 assistant 历史并回传历史 `reasoning_content`（Qwen 3.6+ 需要 `preserve_thinking`，否则每轮重新思考），
+  关闭：`TRAE_IDEA_REPLAY_REASONING=0`；
+- 可选 `TRAE_IDEA_REASONING_WATCHDOG_CHARS=<N>` 开启“推理看门狗”：累计 N 个 reasoning 字符仍无正文/工具调用就提前掐断并续跑，第 n 次续跑阈值按 2^n 倍放大。
+  默认 `0`（关闭），让模型自然结束——实测提前掐断会让需要长思考的模型每一轮都在同一处被截断，反而更慢更易落入兜底；
+  开启时建议配合 `TRAE_IDEA_MAX_CONTINUATIONS=3`。
+
+OpenCode 侧可选的规避：在 `opencode.jsonc` 里给该模型配置低思考档位 variant（向 Magpie 发 `reasoning_effort: "low"`，对应 provider 注入的简洁系统指令），
+实测同一提示词 `low` 的 reasoning 长度约为 `high` 的 4 成；或直接换 `trae-idea/DeepSeek-V4-Pro` / `DeepSeek-V4-Flash`。
+
 ### 17 个模型与上下文窗口（实测，不扣积分的 IDEA 插件身份）
 
 模型表来自 IDEA 插件当前账号的 `/api/ide/v1/batch_get_detail_param`（`chat_v3` + `chat` 两张表）。
@@ -312,6 +330,7 @@ magpie trae-idea group/all-deepseek-v4.1-flash
 | 插件自动升级后 IDEA 不再走桥接 / boot_config 的 domain 变回 `https://a0ai.marscode.cn` | 插件升级替换了 `codeverse-common-*.jar`，需对新 jar 重新执行 `PatchBootConfig` 并重新改 boot_config（见「安装步骤」） |
 | 改了 `static-models.json` 后 `/v1/models` 还是旧 context | Magpie 网关进程会缓存插件模型：重启 Magpie 进程（`magpie.exe gui agents`），或重新加载插件后再 `magpie provider models trae-idea all` |
 | Magpie 里选了 `trae-idea` 的思考强度但感觉没差别 | Trae IDEA 上游没有原生 `reasoning_effort`（发了也会被忽略），档位由 provider 转成提示词脚手架模拟；低档对强制推理模型仍可能输出 reasoning。要原生 thinking budget 只能换 Trae CN/SOLO 身份（走积分体系，不推荐） |
+| `qwen-3.6-plus` 长时间只推理不出字 / OpenCode 报 `OpenAI Chat stream ended without finish_reason` 后反复重试 | 模型在复杂任务上会先推理到上游约 16K token 上限并被截断：provider 会自动回传 reasoning 续跑，耗尽后输出兜底文本 + `finish_reason=stop`（见「只有推理没有正文的自动续跑」）；若经常落入兜底，调大 `TRAE_IDEA_MAX_CONTINUATIONS`、用低 effort 档位或换 `trae-idea/DeepSeek-V4-Pro` |
 | Builder with MCP 怎么调思考强度 | 在 `~/.trae-magpie-bridge/config.json` 设 `agentEffort`（或环境变量 `TRAE_AGENT_EFFORT`），或在消息里写 `[effort:max]` / 关键词；桥接会把 `reasoning_effort` 传给 Magpie 路由组 |
 | 在 IDEA 里上传/粘贴图片后模型看不到图片 | 确认桥接是新版（日志 `images=1`），且当前 Magpie 路由模型支持图片输入；桥接会把插件原生上传的 `image_id` 转成 base64 `image_url` 发给 Magpie。若仍失败看 `logs/bridge.err.log` 是否 `get_resource_url` 401/下载失败 |
 | 纯文本模型（不支持多模态）收到图片怎么办 | 走 Magpie 自带多模态链路：由 `visionModel` 先生成图片描述并缓存到 `vision-cache.jsonl`，再把文字交给纯文本模型；`trae-idea` provider 对 `images: false` 的模型会丢弃 `image_url` 块作为安全兜底，不会把图片硬发给上游 |

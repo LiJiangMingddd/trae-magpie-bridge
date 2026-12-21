@@ -197,12 +197,33 @@ function sessionIdOf(req, body) {
   return text ? uuidOf(`magpie-trae-first|${PROVIDER}|${text}`) : randomUUID();
 }
 
-function normalizeMessages(messages, supportsImages = true) {
+function reasoningOf(m) {
+  if (!m || typeof m !== 'object') return '';
+  if (typeof m.reasoning_content === 'string') return m.reasoning_content;
+  if (typeof m.reasoning === 'string') return m.reasoning;
+  let r = '';
+  if (Array.isArray(m.content)) {
+    for (const p of m.content) {
+      if (!p || typeof p !== 'object') continue;
+      const t = String(p.type || '').toLowerCase();
+      if ((t === 'reasoning' || t === 'thinking') && typeof p.text === 'string') r += p.text;
+    }
+  }
+  return r;
+}
+
+function contentOnly(content) {
+  if (!Array.isArray(content)) return content;
+  return content.filter((p) => !p || typeof p !== 'object' || !['reasoning', 'thinking'].includes(String(p.type || '').toLowerCase()));
+}
+
+function normalizeMessages(messages, supportsImages = true, replayReasoning = false) {
   const out = [];
   for (const m of messages || []) {
     if (!m || typeof m !== 'object') continue;
     const role = m.role === 'developer' ? 'system' : m.role;
-    const content = normalizeContent(m.content);
+    const reasoning = role === 'assistant' ? reasoningOf(m) : '';
+    const content = normalizeContent(contentOnly(m.content));
     const text = content.filter((c) => c.type === 'text').map((c) => c.text).join('');
     if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
       const calls = [];
@@ -213,7 +234,9 @@ function normalizeMessages(messages, supportsImages = true) {
         if (typeof args !== 'string') args = JSON.stringify(args);
         calls.push({ id: String(c.id ?? 'call_' + calls.length), type: 'function', function_call: { name, arguments: args } });
       }
-      out.push({ role: 'assistant', content: text ? [{ type: 'text', text }] : null, ...(calls.length ? { tool_calls: calls } : {}) });
+      const msg = { role: 'assistant', content: text ? [{ type: 'text', text }] : null, ...(calls.length ? { tool_calls: calls } : {}) };
+      if (reasoning && replayReasoning) msg.reasoning_content = reasoning;
+      out.push(msg);
       continue;
     }
     if (role === 'tool') {
@@ -226,8 +249,17 @@ function normalizeMessages(messages, supportsImages = true) {
       blocks = blocks.filter((c) => c.type === 'text');
       if (!blocks.length && hadImage) blocks = [{ type: 'text', text: '[User attached an image; this model does not accept image input.]' }];
     }
-    if (!blocks.length) continue;
-    out.push({ role: role === 'system' ? 'system' : 'user', content: blocks });
+    if (!blocks.length) {
+      if (role === 'assistant' && reasoning && replayReasoning) {
+        // Reasoning-only assistant turn: Trae rejects `content: null`, an empty
+        // text block keeps the role in the transcript.
+        out.push({ role: 'assistant', content: [{ type: 'text', text: '' }], reasoning_content: reasoning });
+      }
+      continue;
+    }
+    const msg = { role: role === 'system' ? 'system' : role === 'assistant' ? 'assistant' : 'user', content: blocks };
+    if (role === 'assistant' && reasoning && replayReasoning) msg.reasoning_content = reasoning;
+    out.push(msg);
   }
   // Trae takes no two messages of one role in a row (tool results aside).
   const merged = [];
@@ -292,9 +324,21 @@ function effortDirective(level) {
   return `<reasoning_effort level="${level}">\n${text}\n</reasoning_effort>`;
 }
 
-const WATCHDOG_CHARS = Number(process.env.TRAE_IDEA_REASONING_WATCHDOG_CHARS || 20000);
+const WATCHDOG_CHARS = Number(process.env.TRAE_IDEA_REASONING_WATCHDOG_CHARS || 0);
 const WATCHDOG_NUDGE = '<reasoning_watchdog>\nYou have already spent a long time thinking without producing any output. Stop reasoning now. Do not continue analyzing, designing or re-checking. Immediately produce the final response: call the required tool with complete arguments, or output the final answer directly.\n</reasoning_watchdog>';
 const WATCHDOG_NUDGE_STRONG = '<reasoning_watchdog>\nStop. Do not think any further. Your next tokens must be the final answer or a tool call, with no additional analysis.\n</reasoning_watchdog>';
+const WATCHDOG_FALLBACK_TEXT = '（模型在推理阶段耗尽输出预算，没有产出正文或工具调用。已自动中止以避免空转。请压缩会话上下文后重试，或切换到其他模型，例如 trae-idea/DeepSeek-V4-Pro、trae-idea/DeepSeek-V4-Flash。）';
+const CONTINUE_NUDGE = 'Previous turn ended unexpectedly. Continue from where you left off. Do not repeat work you already finished; give the final answer or call the next tool.';
+const CONTINUE_NUDGE_STRONG = 'Your previous reply was cut off before it produced any visible text or tool call. Do not think any further. Immediately give the final answer or call the tool.';
+const MAX_CONTINUATIONS = Number(process.env.TRAE_IDEA_MAX_CONTINUATIONS || 2);
+const REPLAY_REASONING = !/^(0|false|off|no)$/i.test(String(process.env.TRAE_IDEA_REPLAY_REASONING || '1'));
+const DEBUG = /^(1|true|on|yes)$/i.test(String(process.env.TRAE_IDEA_DEBUG || ''));
+const DEBUG_FILE = path.join(os.tmpdir(), 'trae-idea-debug.jsonl');
+
+function dbg(tag, extra) {
+  if (!DEBUG) return;
+  try { fs.appendFileSync(DEBUG_FILE, JSON.stringify({ t: new Date().toISOString(), tag, ...extra }) + '\n'); } catch {}
+}
 
 function appendSystem(messages, text) {
   if (!text) return messages;
@@ -308,15 +352,28 @@ function appendSystem(messages, text) {
   return out;
 }
 
-function buildChatBody(chat, req, session, nudge) {
+function appendContinue(messages, text) {
+  if (!text) return messages;
+  const out = messages.map((m) => ({ ...m, content: Array.isArray(m.content) ? m.content.map((c) => ({ ...c })) : m.content }));
+  const last = out[out.length - 1];
+  if (last && last.role === 'user' && Array.isArray(last.content) && last.content.every((c) => c.type === 'text')) {
+    last.content.push({ type: 'text', text: `\n\n${text}` });
+  } else {
+    out.push({ role: 'user', content: [{ type: 'text', text }] });
+  }
+  return out;
+}
+
+function buildChatBody(chat, req, session, opts = {}) {
   const model = String(chat.model || 'qwen-3.6-plus').trim();
   const modelInfo = STATIC_MODELS.find((m) => m.id === model);
   const supportsImages = modelInfo ? modelInfo.images === true : true;
-  let messages = normalizeMessages(chat.messages, supportsImages);
+  const replayReasoning = opts.replayReasoning ?? REPLAY_REASONING;
+  let messages = normalizeMessages(Array.isArray(opts.messages) ? opts.messages : chat.messages, supportsImages, replayReasoning);
   const effortRaw = chat.reasoning_effort ?? chat.reasoningEffort ?? (chat.reasoning && typeof chat.reasoning === 'object' ? chat.reasoning.effort : undefined);
   const directive = effortDirective(normalizeEffort(effortRaw));
   if (directive) messages = appendSystem(messages, directive);
-  if (nudge) messages = appendSystem(messages, nudge);
+  if (opts.nudge) messages = appendSystem(messages, opts.nudge);
   const body = {
     messages,
     function: CHAT_FUNCTION,
@@ -326,7 +383,9 @@ function buildChatBody(chat, req, session, nudge) {
     request_id: randomUUID(),
     session_id: sessionIdOf(req, chat),
   };
-  if (Number.isFinite(chat.max_tokens) && chat.max_tokens > 0) body.max_tokens = Math.min(Math.floor(chat.max_tokens), 32000);
+  let maxTokens = Number.isFinite(chat.max_tokens) && chat.max_tokens > 0 ? Math.min(Math.floor(chat.max_tokens), 32000) : 16000;
+  if (opts.maxTokens && opts.maxTokens > maxTokens) maxTokens = Math.min(Math.floor(opts.maxTokens), 64000);
+  if (maxTokens > 0) body.max_tokens = maxTokens;
   if (typeof chat.temperature === 'number') body.temperature = chat.temperature;
   const tools = normalizeTools(chat.tools);
   if (tools && chat.tool_choice !== 'none') {
@@ -426,7 +485,7 @@ function parseEvent(ev) {
   return { event: name, data: ev.data };
 }
 
-function streamOpenAi(upstream, { id, model, created, includeUsage, onRetry }) {
+function streamOpenAi(upstream, { id, model, created, includeUsage, onContinue, attempt = 0, maxAttempts = MAX_CONTINUATIONS }) {
   const decoder = new SoloDecoder();
   const td = new TextDecoder();
   const thoughts = new Thoughts();
@@ -440,6 +499,8 @@ function streamOpenAi(upstream, { id, model, created, includeUsage, onRetry }) {
       const chunk = (delta, finishReason) => send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: delta || {}, finish_reason: finishReason ?? null }] });
       let sawToolCall = false, lastFinish = '', usage, failed = false;
       let watchdogFired = false, sawContent = false;
+      let contentChars = 0;
+      const watchdogLimit = WATCHDOG_CHARS * Math.pow(2, attempt);
       const emit = (events) => {
         for (const rawEv of events) {
           const ev = parseEvent(rawEv);
@@ -463,13 +524,13 @@ function streamOpenAi(upstream, { id, model, created, includeUsage, onRetry }) {
           const reasoning = typeof d.reasoning_content === 'string' ? d.reasoning_content : '';
           const calls = toolCallsOf(d);
           if (calls.length) sawToolCall = true;
-          if (content) sawContent = true;
+          if (content) { sawContent = true; contentChars += content.length; }
           const delta = {};
           if (content) delta.content = content;
           if (reasoning) {
             const r = thoughts.add(reasoning);
             if (r) delta.reasoning_content = r;
-            if (!watchdogFired && !sawContent && !sawToolCall && WATCHDOG_CHARS > 0 && thoughts.all.length >= WATCHDOG_CHARS) {
+            if (!watchdogFired && !sawContent && !sawToolCall && watchdogLimit > 0 && thoughts.all.length >= watchdogLimit) {
               watchdogFired = true;
               reader?.cancel().catch(() => {});
               break;
@@ -493,13 +554,17 @@ function streamOpenAi(upstream, { id, model, created, includeUsage, onRetry }) {
       } catch (e) {
         if (!closed && !watchdogFired) { failed = true; send({ error: { message: e?.message ?? String(e), type: 'api_error' } }); }
       }
-      if (watchdogFired && !failed && !sawContent && !sawToolCall && onRetry && !closed) {
-        let retryBody = null;
-        try { retryBody = await onRetry(); } catch {}
-        if (retryBody) {
-          const r2 = streamOpenAi(retryBody, { id, model, created, includeUsage, onRetry: null });
+      const reasoningOnly = !failed && !watchdogFired && !sawContent && !sawToolCall && thoughts.all.length > 0;
+      dbg('stream-end', { attempt, watchdogFired, watchdogLimit, reasoningOnly, sawContent, sawToolCall, failed, reasoningChars: thoughts.all.length, contentChars, finish: lastFinish });
+      if (!failed && !closed && (watchdogFired || reasoningOnly)) {
+        let next = null;
+        if (onContinue && attempt < maxAttempts) {
+          try { next = await onContinue({ reasoning: thoughts.all, attempt: attempt + 1 }); } catch {}
+        }
+        dbg('continue', { attempt: attempt + 1, requested: !!(onContinue && attempt < maxAttempts), hasBody: !!next?.body });
+        if (next && next.body) {
+          const r2 = streamOpenAi(next.body, { id, model, created, includeUsage, onContinue, attempt: attempt + 1, maxAttempts });
           const rd = r2.getReader();
-          let got = false;
           for (;;) {
             const { done, value } = await rd.read();
             if (done) break;
@@ -509,8 +574,15 @@ function streamOpenAi(upstream, { id, model, created, includeUsage, onRetry }) {
           if (!closed) { try { controller.close(); } catch {} }
           return;
         }
+        // Continuations exhausted: emit a readable fallback so the client sees a clean finish.
+        chunk({ content: WATCHDOG_FALLBACK_TEXT });
+        chunk({}, 'stop');
+        if (includeUsage && usage) send({ id, object: 'chat.completion.chunk', created, model, choices: [], usage });
+        sendDone();
+        if (!closed) { try { controller.close(); } catch {} }
+        return;
       }
-      if (!failed && !watchdogFired) {
+      if (!failed) {
         chunk({}, sawToolCall ? 'tool_calls' : lastFinish || 'stop');
         if (includeUsage && usage) send({ id, object: 'chat.completion.chunk', created, model, choices: [], usage });
       }
@@ -557,6 +629,7 @@ export const TraeIdeaProvider = async () => ({
           try { chat = JSON.parse(text); } catch { return jsonError(400, 'only JSON chat/completions requests are supported'); }
           const wantsStream = chat.stream === true;
           const includeUsage = chat?.stream_options?.include_usage === true;
+          dbg('request', { model: chat.model, stream: wantsStream, maxTokens: chat.max_tokens, messages: Array.isArray(chat.messages) ? chat.messages.length : 0, lastRoles: (chat.messages || []).slice(-3).map((m) => m?.role), tools: Array.isArray(chat.tools) ? chat.tools.length : 0, effort: chat.reasoning_effort ?? chat.reasoningEffort });
           const body = buildChatBody(chat, req, session);
           let enc;
           try { enc = encryptBody(JSON.stringify(body)); } catch (e) { return jsonError(500, `encrypt failed: ${e?.message ?? e}`); }
@@ -584,8 +657,16 @@ export const TraeIdeaProvider = async () => ({
           }
           const id = `chatcmpl-${Date.now()}${Math.floor(Math.random() * 1000)}`;
           const created = Math.floor(Date.now() / 1000);
-          const startUpstream = async (nudge, signal) => {
-            const b = buildChatBody(chat, req, session, nudge);
+          const baseMaxTokens = Number.isFinite(chat.max_tokens) && chat.max_tokens > 0 ? Math.min(Math.floor(chat.max_tokens), 32000) : 16000;
+          const continuationFor = async (attempt, reasoning, strong) => {
+            const msgs = Array.isArray(chat.messages) ? [...chat.messages] : [];
+            msgs.push({ role: 'assistant', content: [{ type: 'text', text: '' }], reasoning_content: reasoning || '' });
+            msgs.push({ role: 'user', content: [{ type: 'text', text: strong ? CONTINUE_NUDGE_STRONG : CONTINUE_NUDGE }] });
+            const bumped = Math.min(baseMaxTokens * Math.pow(2, attempt), 64000);
+            return startUpstream({ messages: msgs, maxTokens: bumped });
+          };
+          const startUpstream = async (opts = {}, signal) => {
+            const b = buildChatBody(chat, req, session, opts);
             const e = encryptBody(JSON.stringify(b));
             const h = headersFor(session, true);
             h['x-request-pin'] = e.requestPin;
@@ -597,72 +678,64 @@ export const TraeIdeaProvider = async () => ({
             }
             return r;
           };
-          if (!wantsStream) {
-            const raw = await res.text();
+          const collectNonStream = async (r) => {
+            const raw = await r.text();
             const dec = new SoloDecoder();
             const events = [...dec.push(raw), ...dec.end()].map(parseEvent);
-            let content = '', reasoning = '', finish = 'stop', u;
-            const toolCalls = [];
-            const th = new Thoughts();
-            let emptyReasoning = false;
+            const acc = { content: '', reasoning: '', finish: 'stop', u: undefined, toolCalls: [], th: new Thoughts(), error: null };
             for (const ev of events) {
               const d = ev.data;
               if (!d) continue;
-              if (ev.event === 'error') return jsonError(502, d.message || `Trae error ${d.code}`);
-              if (d.usage) u = usageOf(d.usage);
-              if (ev.event === 'token_usage' || ev.event === 'usage') u = usageOf(d);
-              if (ev.event === 'done') { finish = d.finish_reason || finish; continue; }
-              if (typeof d.response === 'string') content += d.response;
-              if (typeof d.reasoning_content === 'string') { const r = th.add(d.reasoning_content); if (r) reasoning += r; }
+              if (ev.event === 'error') { acc.error = d.message || `Trae error ${d.code}`; break; }
+              if (d.usage) acc.u = usageOf(d.usage);
+              if (ev.event === 'token_usage' || ev.event === 'usage') acc.u = usageOf(d);
+              if (ev.event === 'done') { acc.finish = d.finish_reason || acc.finish; continue; }
+              if (typeof d.response === 'string') acc.content += d.response;
+              if (typeof d.reasoning_content === 'string') { const x = acc.th.add(d.reasoning_content); if (x) acc.reasoning += x; }
               for (const tc of toolCallsOf(d)) {
                 const i = Number.isFinite(tc.index) ? tc.index : 0;
-                const hit = toolCalls.find((x) => (x.index ?? 0) === i);
-                if (!hit) toolCalls.push({ ...tc });
+                const hit = acc.toolCalls.find((x) => (x.index ?? 0) === i);
+                if (!hit) acc.toolCalls.push({ ...tc });
                 else { if (tc.id) hit.id = tc.id; if (tc.function?.name) hit.function.name = tc.function.name; hit.function.arguments += tc.function?.arguments ?? ''; }
               }
             }
-            if (!content && !toolCalls.length && reasoning.length >= WATCHDOG_CHARS) emptyReasoning = true;
-            if (emptyReasoning) {
+            return acc;
+          };
+          if (!wantsStream) {
+            let acc = await collectNonStream(res);
+            if (acc.error) return jsonError(502, acc.error);
+            for (let attempt = 1; attempt <= MAX_CONTINUATIONS && !acc.content && !acc.toolCalls.length && acc.reasoning; attempt++) {
               try {
-                const r2 = await startUpstream(WATCHDOG_NUDGE_STRONG, init?.signal);
-                const raw2 = await r2.text();
-                const dec2 = new SoloDecoder();
-                const events2 = [...dec2.push(raw2), ...dec2.end()].map(parseEvent);
-                content = ''; reasoning = ''; finish = 'stop'; u = undefined; toolCalls.length = 0;
-                const th2 = new Thoughts();
-                for (const ev of events2) {
-                  const d = ev.data;
-                  if (!d) continue;
-                  if (ev.event === 'error') return jsonError(502, d.message || `Trae error ${d.code}`);
-                  if (d.usage) u = usageOf(d.usage);
-                  if (ev.event === 'token_usage' || ev.event === 'usage') u = usageOf(d);
-                  if (ev.event === 'done') { finish = d.finish_reason || finish; continue; }
-                  if (typeof d.response === 'string') content += d.response;
-                  if (typeof d.reasoning_content === 'string') { const r = th2.add(d.reasoning_content); if (r) reasoning += r; }
-                  for (const tc of toolCallsOf(d)) {
-                    const i = Number.isFinite(tc.index) ? tc.index : 0;
-                    const hit = toolCalls.find((x) => (x.index ?? 0) === i);
-                    if (!hit) toolCalls.push({ ...tc });
-                    else { if (tc.id) hit.id = tc.id; if (tc.function?.name) hit.function.name = tc.function.name; hit.function.arguments += tc.function?.arguments ?? ''; }
-                  }
-                }
-              } catch {}
+                const r2 = await startUpstream({ messages: (() => {
+                  const msgs = Array.isArray(chat.messages) ? [...chat.messages] : [];
+                  msgs.push({ role: 'assistant', content: [{ type: 'text', text: '' }], reasoning_content: acc.reasoning });
+                  msgs.push({ role: 'user', content: [{ type: 'text', text: attempt > 1 ? CONTINUE_NUDGE_STRONG : CONTINUE_NUDGE }] });
+                  return msgs;
+                })(), maxTokens: Math.min(baseMaxTokens * Math.pow(2, attempt), 64000) }, init?.signal);
+                const next = await collectNonStream(r2);
+                if (next.error) break;
+                acc = { ...next, reasoning: acc.reasoning + (next.reasoning || '') };
+              } catch { break; }
             }
-            if (toolCalls.length) finish = 'tool_calls';
-            const message = { role: 'assistant', content: content || (toolCalls.length ? null : '') };
-            if (reasoning) message.reasoning_content = reasoning;
-            if (toolCalls.length) message.tool_calls = toolCalls.map((c) => ({ ...(c.id ? { id: c.id } : {}), type: 'function', function: c.function }));
-            return new Response(JSON.stringify({ id, object: 'chat.completion', created, model: chat.model || body.model, choices: [{ index: 0, message, finish_reason: finish }], ...(u ? { usage: u } : {}) }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+            if (!acc.content && !acc.toolCalls.length) {
+              acc.content = acc.reasoning ? WATCHDOG_FALLBACK_TEXT : '';
+            }
+            if (acc.toolCalls.length) acc.finish = 'tool_calls';
+            const message = { role: 'assistant', content: acc.content || (acc.toolCalls.length ? null : '') };
+            if (acc.reasoning) message.reasoning_content = acc.reasoning;
+            if (acc.toolCalls.length) message.tool_calls = acc.toolCalls.map((c) => ({ ...(c.id ? { id: c.id } : {}), type: 'function', function: c.function }));
+            return new Response(JSON.stringify({ id, object: 'chat.completion', created, model: chat.model || body.model, choices: [{ index: 0, message, finish_reason: acc.finish }], ...(acc.u ? { usage: acc.u } : {}) }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
           }
-          const onRetry = async () => {
+          const onContinue = async ({ reasoning, attempt }) => {
             try {
-              const r2 = await startUpstream(WATCHDOG_NUDGE_STRONG, init?.signal);
-              return r2.body;
-            } catch {
+              const r2 = await continuationFor(attempt, reasoning, attempt > 1);
+              return { body: r2.body };
+            } catch (e) {
+              dbg('continue-error', { attempt, error: e?.message ?? String(e) });
               return null;
             }
           };
-          return new Response(streamOpenAi(res.body, { id, model: chat.model || body.model, created, includeUsage, onRetry }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
+          return new Response(streamOpenAi(res.body, { id, model: chat.model || body.model, created, includeUsage, onContinue }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
         },
       };
     },
