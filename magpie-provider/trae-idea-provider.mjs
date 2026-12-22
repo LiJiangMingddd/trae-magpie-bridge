@@ -1,6 +1,6 @@
 // Trae (JetBrains IDEA plugin) provider for magpie.
-// The model calls go to Trae's own llm_utils_chat endpoint, encrypted the same
-// way the IDEA plugin encrypts them (AES-256-GCM, see ../lib/crypto.mjs).
+// Model calls use Trae's native agent endpoint (create_agent_task / chat_v3),
+// encrypted the same way the IDEA plugin encrypts them (AES-256-GCM).
 //
 // No credential is stored in this repository. The Cloud-IDE-JWT is read at
 // request time, in this order, from the first source that holds a usable one:
@@ -25,16 +25,15 @@ const HOME_SESSION_FILE = path.join(HOME, '.trae-magpie-bridge', 'idea-session.j
 const REPO_SESSION_FILE = path.resolve(__dirname, '..', 'data', 'idea-session.json');
 const MAGPIE_AUTH_FILE = path.join(HOME, '.config', 'magpie', 'plugin-auth.json');
 const STATIC_MODELS = JSON.parse(fs.readFileSync(path.join(__dirname, 'lib', 'static-models.json'), 'utf8'));
-const CHAT_FUNCTION = 'chat_v3';
 const USER_AGENT = 'TraeClient/TTNet';
 
 // Public client profile the IDEA plugin sends (not credentials).
 const CLIENT = {
   appId: 'a4c6c500-6846-45b6-94f6-1b231eb53742',
-  appVersion: 'default',
-  ideVersion: '1.7.0.6',
-  ideVersionCode: '1007000006',
-  appVersionCode: '1007000006',
+  appVersion: '1.7.0.10',
+  ideVersion: '1.7.0.10',
+  ideVersionCode: '1007000010',
+  appVersionCode: '1007000010',
   pluginChannel: 'jetbrain',
   ideVersionType: 'stable',
   trafficType: 'prod',
@@ -48,13 +47,17 @@ function readJson(file) {
   }
 }
 
-function expiresOf(token) {
+function tokenPayload(token) {
   try {
-    const payload = JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString('utf8'));
-    return Number(payload.exp) * 1000 || 0;
+    return JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString('utf8'));
   } catch {
-    return 0;
+    return null;
   }
+}
+
+function expiresOf(token) {
+  const payload = tokenPayload(token);
+  return Number(payload?.exp) * 1000 || 0;
 }
 
 function readCapturedSession() {
@@ -71,13 +74,13 @@ function magpieTraeTokens() {
   const out = [];
   for (const [key, v] of Object.entries(auth)) {
     if (!/^trae-cn(#|$)/.test(key) || !v || !v.access) continue;
-    out.push({ token: String(v.access), uid: v.uid, accountId: v.accountId, expires: Number(v.expires) || expiresOf(v.access), source: `magpie:${key}` });
+    out.push({ token: String(v.access), uid: v.uid ?? v.accountId, expires: Number(v.expires) || expiresOf(v.access), source: `magpie:${key}` });
   }
   return out;
 }
 
-// pickSession returns the freshest usable Cloud-IDE-JWT and the client headers
-// to send with it. Returns null when nothing usable is available.
+// pickSession returns a usable Cloud-IDE-JWT and the client headers to send
+// with it. Returns null when nothing usable is available.
 function pickSession() {
   const captured = readCapturedSession();
   const candidates = [];
@@ -86,13 +89,18 @@ function pickSession() {
   for (const t of magpieTraeTokens()) candidates.push(t);
   if (captured) candidates.push({ token: captured.token, expires: expiresOf(captured.token), source: 'idea-session' });
   const now = Date.now();
-  const usable = candidates.filter((c) => c.token && c.expires > now + 60000).sort((a, b) => b.expires - a.expires);
-  const chosen = usable[0] || candidates.sort((a, b) => (b.expires || 0) - (a.expires || 0))[0];
+  const usable = candidates.filter((c) => c.token && c.expires > now + 60000);
+  // The bridge-captured IDEA token is paired with the captured device id and
+  // is the identity the native agent endpoint accepts best.
+  const capturedUsable = usable.find((c) => c.source === 'idea-session');
+  const chosen = capturedUsable || usable.sort((a, b) => b.expires - a.expires)[0] || candidates.sort((a, b) => (b.expires || 0) - (a.expires || 0))[0];
   if (!chosen) return null;
+  const payload = tokenPayload(chosen.token);
   return {
     token: chosen.token,
     expires: chosen.expires || 0,
     source: chosen.source,
+    uid: String(chosen.uid || payload?.data?.id || payload?.user_id || payload?.id || payload?.sub || ''),
     deviceId: (captured && captured.deviceId) || '0',
     appId: (captured && captured.appId) || CLIENT.appId,
     appVersion: (captured && captured.appVersion) || CLIENT.appVersion,
@@ -131,7 +139,7 @@ function headersFor(session, stream) {
 function traeErrorStatus(code) {
   const c = Number(code) || 0;
   if (c === 4011 || c === 4008 || c === 1005 || c === 429) return 429;
-  if (c === 4001 || c === 400) return 400;
+  if (c === 4001 || c === 400 || c === 5100000) return 400;
   if (c === 401 || c === 403) return 401;
   return 502;
 }
@@ -150,14 +158,34 @@ function uuidOf(s) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
-function imageUrlOf(part) {
-  const v = part?.image_url ?? part?.imageUrl ?? part?.url;
-  if (typeof v === 'string') return v;
-  if (v && typeof v === 'object' && typeof v.url === 'string') return v.url;
-  if (part?.source && part.source.type === 'base64' && part.source.data) {
-    return `data:${part.source.media_type || 'image/png'};base64,${part.source.data}`;
+const randomHex24 = () => randomBytes(12).toString('hex');
+
+function imageUrlFromPart(p) {
+  const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const objUrl = (v) => {
+    if (typeof v === 'string') return str(v);
+    if (v && typeof v === 'object') return str(v.url) || str(v.image_url) || str(v.image_id) || str(v.imageId);
+    return null;
+  };
+  const bare = (v, media) => {
+    const s = str(v);
+    if (!s) return null;
+    if (/^(data:|https?:\/\/)/i.test(s)) return s;
+    if (/^[A-Za-z0-9+/=\s]+$/.test(s) && s.length > 64) return `data:${media || 'image/png'};base64,${s.replace(/\s+/g, '')}`;
+    return null;
+  };
+  if (p.source && typeof p.source === 'object') {
+    const src = p.source;
+    if (src.type === 'base64' && str(src.data)) {
+      return `data:${src.media_type || src.mediaType || 'image/png'};base64,${String(src.data).replace(/\s+/g, '')}`;
+    }
+    if (str(src.url)) return str(src.url);
   }
-  return '';
+  const direct = objUrl(p.image_url) || objUrl(p.imageUrl) || objUrl(p.url) || objUrl(p.image_id) || objUrl(p.imageId);
+  if (direct) return direct;
+  if (str(p.data)) return bare(p.data, p.media_type || p.mediaType || p.mime_type || p.mimeType);
+  if (typeof p.image_url === 'string' || typeof p.image_url === 'object') return null;
+  return null;
 }
 
 function normalizeContent(content) {
@@ -180,8 +208,8 @@ function normalizeContent(content) {
       continue;
     }
     if (type === 'image_url' || type === 'input_image' || type === 'image') {
-      const url = imageUrlOf(p);
-      if (url) out.push({ type: 'image_url', image_url: { url } });
+      const url = imageUrlFromPart(p);
+      if (url) out.push({ type: 'image', url });
       continue;
     }
     if (!type && typeof p.text === 'string' && p.text) out.push({ type: 'text', text: p.text });
@@ -189,20 +217,50 @@ function normalizeContent(content) {
   return out;
 }
 
-const partText = (content) => {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return content == null ? '' : String(content);
-  return content.map((p) => (typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : '')).join('');
-};
+const partText = (content) => normalizeContent(content).filter((p) => p.type === 'text').map((p) => p.text).join('');
+const partImages = (content) => normalizeContent(content).filter((p) => p.type === 'image').map((p) => p.url);
 
-function sessionIdOf(req, body) {
-  const h = req?.headers;
-  const raw = h?.get?.('x-magpie-session') || h?.get?.('x-magpie-trae-session') || '';
-  const s = String(raw).trim().slice(0, 128);
-  if (s) return uuidOf(`magpie-trae-session|${PROVIDER}|${s}`);
-  const first = (Array.isArray(body.messages) ? body.messages : []).find((m) => m?.role === 'user');
-  const text = partText(first?.content).trim();
-  return text ? uuidOf(`magpie-trae-first|${PROVIDER}|${text}`) : randomUUID();
+async function resolveImageUrl(raw) {
+  let u = String(raw || '').trim();
+  if (!u) return null;
+  if (/^data:/i.test(u)) {
+    if (!/^data:image\//i.test(u)) throw new Error('unsupported image data URL');
+    if (/;base64,/i.test(u)) {
+      const comma = u.indexOf(',');
+      return `${u.slice(0, comma + 1)}${u.slice(comma + 1).replace(/\s+/g, '')}`;
+    }
+    return u;
+  }
+  if (/^https?:\/\//i.test(u)) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 20000);
+    try {
+      const r = await fetch(u, { signal: ac.signal, redirect: 'follow' });
+      if (!r.ok) throw new Error(`download failed HTTP ${r.status}`);
+      const ctRaw = (r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (!buf.length) throw new Error('empty image');
+      if (buf.length > 20 * 1024 * 1024) throw new Error('image exceeds 20MB');
+      const mime = /^image\//.test(ctRaw) ? ctRaw : 'image/png';
+      return `data:${mime};base64,${buf.toString('base64')}`;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (/^[A-Za-z0-9+/=\s]{64,}$/.test(u)) {
+    u = u.replace(/\s+/g, '');
+    return `data:image/png;base64,${u}`;
+  }
+  throw new Error(`unsupported image URL: ${u.slice(0, 80)}`);
+}
+
+async function resolveImages(list) {
+  const out = [];
+  for (const raw of list || []) {
+    const v = await resolveImageUrl(raw);
+    if (v) out.push(v);
+  }
+  return out;
 }
 
 function reasoningOf(m) {
@@ -220,81 +278,16 @@ function reasoningOf(m) {
   return r;
 }
 
-function contentOnly(content) {
-  if (!Array.isArray(content)) return content;
-  return content.filter((p) => !p || typeof p !== 'object' || !['reasoning', 'thinking'].includes(String(p.type || '').toLowerCase()));
-}
-
-function normalizeMessages(messages, supportsImages = true, replayReasoning = false) {
-  const out = [];
-  for (const m of messages || []) {
-    if (!m || typeof m !== 'object') continue;
-    const role = m.role === 'developer' ? 'system' : m.role;
-    const reasoning = role === 'assistant' ? reasoningOf(m) : '';
-    const content = normalizeContent(contentOnly(m.content));
-    const text = content.filter((c) => c.type === 'text').map((c) => c.text).join('');
-    if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
-      const calls = [];
-      for (const c of m.tool_calls) {
-        const name = String(c.function?.name ?? c.name ?? '').trim();
-        if (!name) continue;
-        let args = c.function?.arguments ?? c.arguments ?? '{}';
-        if (typeof args !== 'string') args = JSON.stringify(args);
-        calls.push({ id: String(c.id ?? 'call_' + calls.length), type: 'function', function_call: { name, arguments: args } });
-      }
-      const msg = { role: 'assistant', content: text ? [{ type: 'text', text }] : null, ...(calls.length ? { tool_calls: calls } : {}) };
-      if (reasoning && replayReasoning) msg.reasoning_content = reasoning;
-      out.push(msg);
-      continue;
-    }
-    if (role === 'tool') {
-      out.push({ role: 'tool', tool_call_id: String(m.tool_call_id ?? ''), content: [{ type: 'text', text: text || '(no output)' }] });
-      continue;
-    }
-    let blocks = role === 'system' ? content.filter((c) => c.type === 'text') : content;
-    if (!supportsImages && role !== 'system') {
-      const hadImage = blocks.some((c) => c.type === 'image_url');
-      blocks = blocks.filter((c) => c.type === 'text');
-      if (!blocks.length && hadImage) blocks = [{ type: 'text', text: '[User attached an image; this model does not accept image input.]' }];
-    }
-    if (!blocks.length) {
-      if (role === 'assistant' && reasoning && replayReasoning) {
-        // Reasoning-only assistant turn: Trae rejects `content: null`, an empty
-        // text block keeps the role in the transcript.
-        out.push({ role: 'assistant', content: [{ type: 'text', text: '' }], reasoning_content: reasoning });
-      }
-      continue;
-    }
-    const msg = { role: role === 'system' ? 'system' : role === 'assistant' ? 'assistant' : 'user', content: blocks };
-    if (role === 'assistant' && reasoning && replayReasoning) msg.reasoning_content = reasoning;
-    out.push(msg);
-  }
-  // Trae takes no two messages of one role in a row (tool results aside).
-  const merged = [];
-  for (const m of out) {
-    const last = merged[merged.length - 1];
-    if (last && last.role === m.role && m.role !== 'tool' && m.role !== 'assistant') {
-      const allText = [...last.content, ...m.content].every((c) => c.type === 'text');
-      if (allText) {
-        last.content = [{ type: 'text', text: `${last.content.map((c) => c.text).join('')}\n\n${m.content.map((c) => c.text).join('')}` }];
-      } else {
-        last.content = [...last.content, ...m.content];
-      }
-    } else merged.push(m);
-  }
-  return merged;
-}
-
 function normalizeTools(tools) {
-  if (!Array.isArray(tools) || !tools.length) return undefined;
+  if (!Array.isArray(tools) || !tools.length) return [];
   const out = [];
   for (const t of tools) {
-    const f = t.function ?? t;
+    const f = t?.function ?? t;
     if (!f || !f.name) continue;
     let p = f.parameters;
-    out.push({ type: 'function', function: { name: f.name, description: f.description ?? '', parameters: typeof p === 'string' ? p : JSON.stringify(p ?? {}) } });
+    out.push({ name: String(f.name), description: String(f.description ?? ''), parameters: typeof p === 'string' ? p : JSON.stringify(p ?? {}) });
   }
-  return out.length ? out : undefined;
+  return out;
 }
 
 const EFFORT_ALIASES = {
@@ -332,14 +325,7 @@ function effortDirective(level) {
   return `<reasoning_effort level="${level}">\n${text}\n</reasoning_effort>`;
 }
 
-const WATCHDOG_CHARS = Number(process.env.TRAE_IDEA_REASONING_WATCHDOG_CHARS || 0);
-const WATCHDOG_NUDGE = '<reasoning_watchdog>\nYou have already spent a long time thinking without producing any output. Stop reasoning now. Do not continue analyzing, designing or re-checking. Immediately produce the final response: call the required tool with complete arguments, or output the final answer directly.\n</reasoning_watchdog>';
-const WATCHDOG_NUDGE_STRONG = '<reasoning_watchdog>\nStop. Do not think any further. Your next tokens must be the final answer or a tool call, with no additional analysis.\n</reasoning_watchdog>';
-const WATCHDOG_FALLBACK_TEXT = '（模型在推理阶段耗尽输出预算，没有产出正文或工具调用。已自动中止以避免空转。请压缩会话上下文后重试，或切换到其他模型，例如 trae-idea/DeepSeek-V4-Pro、trae-idea/DeepSeek-V4-Flash。）';
-const CONTINUE_NUDGE = 'Previous turn ended unexpectedly. Continue from where you left off. Do not repeat work you already finished; give the final answer or call the next tool.';
-const CONTINUE_NUDGE_STRONG = 'Your previous reply was cut off before it produced any visible text or tool call. Do not think any further. Immediately give the final answer or call the tool.';
 const MAX_CONTINUATIONS = Number(process.env.TRAE_IDEA_MAX_CONTINUATIONS || 2);
-const REPLAY_REASONING = !/^(0|false|off|no)$/i.test(String(process.env.TRAE_IDEA_REPLAY_REASONING || '1'));
 const DEBUG = /^(1|true|on|yes)$/i.test(String(process.env.TRAE_IDEA_DEBUG || ''));
 const DEBUG_FILE = path.join(os.tmpdir(), 'trae-idea-debug.jsonl');
 
@@ -348,61 +334,18 @@ function dbg(tag, extra) {
   try { fs.appendFileSync(DEBUG_FILE, JSON.stringify({ t: new Date().toISOString(), tag, ...extra }) + '\n'); } catch {}
 }
 
-function appendSystem(messages, text) {
-  if (!text) return messages;
-  const out = messages.map((m) => ({ ...m, content: Array.isArray(m.content) ? m.content.map((c) => ({ ...c })) : m.content }));
-  const sys = out.find((m) => m.role === 'system');
-  if (sys && Array.isArray(sys.content) && sys.content[0] && sys.content[0].type === 'text') {
-    sys.content[0].text = `${sys.content[0].text}\n\n${text}`;
-  } else {
-    out.unshift({ role: 'system', content: [{ type: 'text', text }] });
+function headerValue(req, init, name) {
+  const lower = name.toLowerCase();
+  const h = init?.headers;
+  if (h) {
+    if (typeof h.get === 'function') {
+      const v = h.get(name) || h.get(lower);
+      if (v) return String(v);
+    } else {
+      for (const k of Object.keys(h)) if (k.toLowerCase() === lower) return String(h[k] ?? '');
+    }
   }
-  return out;
-}
-
-function appendContinue(messages, text) {
-  if (!text) return messages;
-  const out = messages.map((m) => ({ ...m, content: Array.isArray(m.content) ? m.content.map((c) => ({ ...c })) : m.content }));
-  const last = out[out.length - 1];
-  if (last && last.role === 'user' && Array.isArray(last.content) && last.content.every((c) => c.type === 'text')) {
-    last.content.push({ type: 'text', text: `\n\n${text}` });
-  } else {
-    out.push({ role: 'user', content: [{ type: 'text', text }] });
-  }
-  return out;
-}
-
-function buildChatBody(chat, req, session, opts = {}) {
-  const model = String(chat.model || 'qwen-3.6-plus').trim();
-  const modelInfo = STATIC_MODELS.find((m) => m.id === model);
-  const supportsImages = modelInfo ? modelInfo.images === true : true;
-  const replayReasoning = opts.replayReasoning ?? REPLAY_REASONING;
-  let messages = normalizeMessages(Array.isArray(opts.messages) ? opts.messages : chat.messages, supportsImages, replayReasoning);
-  const effortRaw = chat.reasoning_effort ?? chat.reasoningEffort ?? (chat.reasoning && typeof chat.reasoning === 'object' ? chat.reasoning.effort : undefined);
-  const directive = effortDirective(normalizeEffort(effortRaw));
-  if (directive) messages = appendSystem(messages, directive);
-  if (opts.nudge) messages = appendSystem(messages, opts.nudge);
-  const body = {
-    messages,
-    function: CHAT_FUNCTION,
-    config_name: model,
-    model,
-    stream: true,
-    request_id: randomUUID(),
-    session_id: sessionIdOf(req, chat),
-  };
-  let maxTokens = Number.isFinite(chat.max_tokens) && chat.max_tokens > 0 ? Math.min(Math.floor(chat.max_tokens), 32000) : 16000;
-  if (opts.maxTokens && opts.maxTokens > maxTokens) maxTokens = Math.min(Math.floor(opts.maxTokens), 64000);
-  if (maxTokens > 0) body.max_tokens = maxTokens;
-  if (typeof chat.temperature === 'number') body.temperature = chat.temperature;
-  const tools = normalizeTools(chat.tools);
-  if (tools && chat.tool_choice !== 'none') {
-    body.tools = tools;
-    const c = chat.tool_choice;
-    if (c && typeof c === 'object') body.tool_choice = c.function?.name || c.name || 'auto';
-    else if (typeof c === 'string') body.tool_choice = c;
-  }
-  return body;
+  return req?.headers?.get?.(name) || req?.headers?.get?.(lower) || '';
 }
 
 class SoloDecoder {
@@ -455,156 +398,255 @@ function usageOf(raw) {
   return usage;
 }
 
-class Thoughts {
-  constructor() { this.all = ''; this.last = ''; }
-  add(piece) {
-    const s = String(piece ?? '');
-    if (!s) return '';
-    if (s === this.last && s.length >= 8) return '';
-    this.last = s;
-    if (this.all && s.startsWith(this.all)) { const d = s.slice(this.all.length); this.all = s; return d; }
-    const tail = this.all.slice(-s.length);
-    if (tail && s.length >= 8 && s.startsWith(tail)) { const d = s.slice(tail.length); this.all += d; return d; }
-    this.all += s;
-    return s;
-  }
-}
-
-function toolCallsOf(data) {
-  const list = data?.tool_calls;
-  if (!Array.isArray(list)) return [];
-  const out = [];
-  for (const c of list) {
-    const fn = c.function_call || c.function;
-    if (!fn) continue;
-    const name = typeof fn.name === 'string' ? fn.name : '';
-    const args = typeof fn.arguments === 'string' ? fn.arguments : '';
-    if (!name && !args) continue;
-    out.push({ ...(c.id ? { id: c.id } : {}), ...(name ? { type: 'function' } : {}), ...(Number.isFinite(c.index) ? { index: c.index } : {}), function: { ...(name ? { name } : {}), arguments: args } });
-  }
-  return out;
-}
-
-const ANSWER_EVENTS = new Set(['output', 'message', 'delta', 'content', 'text', 'answer', 'chunk', 'output_delta', 'message_delta', 'thought', '']);
-
 function parseEvent(ev) {
   if (!ev.data || typeof ev.data !== 'object') return { event: ev.event, data: ev.data };
   const name = ev.event || String(ev.data.event || ev.data.type || '').toLowerCase();
   return { event: name, data: ev.data };
 }
 
-function streamOpenAi(upstream, { id, model, created, includeUsage, onContinue, attempt = 0, maxAttempts = MAX_CONTINUATIONS }) {
-  const decoder = new SoloDecoder();
-  const td = new TextDecoder();
-  const thoughts = new Thoughts();
-  const enc = new TextEncoder();
-  let reader;
-  let closed = false;
-  return new ReadableStream({
-    async start(controller) {
-      const send = (obj) => { if (!closed) { try { controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`)); } catch { closed = true; } } };
-      const sendDone = () => { if (!closed) { try { controller.enqueue(enc.encode('data: [DONE]\n\n')); } catch { closed = true; } } };
-      const chunk = (delta, finishReason) => send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: delta || {}, finish_reason: finishReason ?? null }] });
-      let sawToolCall = false, lastFinish = '', usage, failed = false;
-      let watchdogFired = false, sawContent = false;
-      let contentChars = 0;
-      const watchdogLimit = WATCHDOG_CHARS * Math.pow(2, attempt);
-      const emit = (events) => {
-        for (const rawEv of events) {
-          const ev = parseEvent(rawEv);
-          const d = ev.data;
-          if (!d || typeof d !== 'object') continue;
-          if (ev.event === 'error') {
-            failed = true;
-            const code = d.code ?? d.Code ?? 0;
-            const msg = d.message || d.msg || d.Message || `Trae error ${code}`;
-            send({ error: { message: msg, type: code === 4008 || code === 1005 || code === 4011 ? 'rate_limit_error' : 'api_error', code: code || null } });
-            continue;
-          }
-          if (d.usage) usage = usageOf(d.usage);
-          if (ev.event === 'token_usage' || ev.event === 'usage') { usage = usageOf(d); continue; }
-          if (ev.event === 'done' || ev.event === 'response_done' || ev.event === 'stream_done') {
-            lastFinish = d.finish_reason || lastFinish;
-            continue;
-          }
-          if (!ANSWER_EVENTS.has(ev.event)) continue;
-          const content = typeof d.response === 'string' ? d.response : (typeof d.content === 'string' ? d.content : '');
-          const reasoning = typeof d.reasoning_content === 'string' ? d.reasoning_content : '';
-          const calls = toolCallsOf(d);
-          if (calls.length) sawToolCall = true;
-          if (content) { sawContent = true; contentChars += content.length; }
-          const delta = {};
-          if (content) delta.content = content;
-          if (reasoning) {
-            const r = thoughts.add(reasoning);
-            if (r) delta.reasoning_content = r;
-            if (!watchdogFired && !sawContent && !sawToolCall && watchdogLimit > 0 && thoughts.all.length >= watchdogLimit) {
-              watchdogFired = true;
-              reader?.cancel().catch(() => {});
-              break;
-            }
-          }
-          if (calls.length) delta.tool_calls = calls;
-          if (Object.keys(delta).length) chunk(delta);
-          if (d.code && !content && !reasoning && !calls.length) { failed = true; send({ error: { message: d.message || `Trae error ${d.code}`, type: 'api_error', code: d.code } }); }
-        }
-      };
-      try {
-        reader = upstream.getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (closed || watchdogFired) break;
-          emit(decoder.push(td.decode(value, { stream: true })));
-          if (failed || watchdogFired) break;
-        }
-        if (!failed && !watchdogFired && !closed) emit(decoder.end());
-      } catch (e) {
-        if (!closed && !watchdogFired) { failed = true; send({ error: { message: e?.message ?? String(e), type: 'api_error' } }); }
-      }
-      const reasoningOnly = !failed && !watchdogFired && !sawContent && !sawToolCall && thoughts.all.length > 0;
-      dbg('stream-end', { attempt, watchdogFired, watchdogLimit, reasoningOnly, sawContent, sawToolCall, failed, reasoningChars: thoughts.all.length, contentChars, finish: lastFinish });
-      if (!failed && !closed && (watchdogFired || reasoningOnly)) {
-        let next = null;
-        if (onContinue && attempt < maxAttempts) {
-          try { next = await onContinue({ reasoning: thoughts.all, attempt: attempt + 1 }); } catch {}
-        }
-        dbg('continue', { attempt: attempt + 1, requested: !!(onContinue && attempt < maxAttempts), hasBody: !!next?.body });
-        if (next && next.body) {
-          const r2 = streamOpenAi(next.body, { id, model, created, includeUsage, onContinue, attempt: attempt + 1, maxAttempts });
-          const rd = r2.getReader();
-          for (;;) {
-            const { done, value } = await rd.read();
-            if (done) break;
-            if (closed) break;
-            try { controller.enqueue(value); } catch { closed = true; break; }
-          }
-          if (!closed) { try { controller.close(); } catch {} }
-          return;
-        }
-        // Continuations exhausted: emit a readable fallback so the client sees a clean finish.
-        chunk({ content: WATCHDOG_FALLBACK_TEXT });
-        chunk({}, 'stop');
-        if (includeUsage && usage) send({ id, object: 'chat.completion.chunk', created, model, choices: [], usage });
-        sendDone();
-        if (!closed) { try { controller.close(); } catch {} }
-        return;
-      }
-      if (!failed) {
-        chunk({}, sawToolCall ? 'tool_calls' : lastFinish || 'stop');
-        if (includeUsage && usage) send({ id, object: 'chat.completion.chunk', created, model, choices: [], usage });
-      }
-      sendDone();
-      if (!closed) { try { controller.close(); } catch {} }
-    },
-    async cancel(reason) { closed = true; try { await reader?.cancel(reason); } catch {} },
-  });
+function parseHistoryData(d) {
+  try {
+    const m = typeof d.messages === 'string' ? JSON.parse(d.messages) : d.messages;
+    const raw = Array.isArray(m?.raw_messages) ? m.raw_messages : Array.isArray(m) ? m : [];
+    return { raw, historyId: d.history_id || '', conversationId: d.conversation_id || '' };
+  } catch {
+    return { raw: [], historyId: d?.history_id || '', conversationId: d?.conversation_id || '' };
+  }
 }
 
-// Read enough of an upstream SSE body to know whether it opens with an error
-// event. Trae answers rate limits with HTTP 200 + `event: error`, so without
-// this peek the client only sees a 200 and an error string inside the stream.
-async function peekStream(res) {
+function assistantTextOfMessage(m) {
+  if (!m || m.role !== 'assistant') return '';
+  return partText(m.content);
+}
+
+function nativeToolCallOf(d) {
+  if (!d || typeof d !== 'object') return null;
+  const rawName = String(d.tool_name || d.name || '').trim();
+  const rawArgs = typeof d.arguments === 'string' ? d.arguments : JSON.stringify(d.arguments ?? {});
+  if (!rawName && !rawArgs) return null;
+  let name = rawName;
+  let args = rawArgs || '{}';
+  if (rawName === 'run_mcp' || rawName.endsWith('run_mcp')) {
+    try {
+      const obj = JSON.parse(rawArgs || '{}');
+      const inner = String(obj.tool_name || obj.toolName || obj.name || '').trim();
+      if (inner) name = inner.replace(/^mcp_client_/, '');
+      const a = obj.args ?? obj.arguments ?? {};
+      args = typeof a === 'string' ? a : JSON.stringify(a);
+    } catch {
+      // keep raw run_mcp args if incomplete
+    }
+  }
+  name = name.replace(/^mcp_client_/, '');
+  const toolcallId = String(d.toolcall_id || d.id || '').trim();
+  return {
+    id: toolcallId ? (toolcallId.startsWith('call_') ? toolcallId : `call_${toolcallId}`) : `call_${randomHex24()}`,
+    nativeId: toolcallId,
+    agentRunId: String(d.agent_run_id || ''),
+    nativeName: rawName || name,
+    name: name || 'unknown_tool',
+    arguments: args,
+    requireLocalExecution: d.require_local_execution !== false,
+  };
+}
+
+const STATE = new Map();
+const MAX_STATES = 200;
+
+function trimStates() {
+  while (STATE.size > MAX_STATES) {
+    const first = STATE.keys().next().value;
+    STATE.delete(first);
+  }
+}
+
+function stateKeyOf(req, init, chat, model) {
+  const header = headerValue(req, init, 'x-magpie-session') || headerValue(req, init, 'x-magpie-trae-session');
+  const msgs = Array.isArray(chat.messages) ? chat.messages : [];
+  const sys = msgs.find((m) => m?.role === 'system' || m?.role === 'developer');
+  const firstUser = msgs.find((m) => m?.role === 'user');
+  const base = `${model}|${String(header || '').slice(0, 128)}|${partText(sys?.content).slice(0, 300)}|${partText(firstUser?.content).slice(0, 800)}`;
+  return uuidOf(base);
+}
+
+function fingerprintOf(chat) {
+  return createHash('sha1').update(JSON.stringify(chat.messages || [])).digest('hex');
+}
+
+function toolsPrompt(tools) {
+  if (!tools || !tools.length) return '';
+  const lines = tools.map((t) => `- ${t.name}: ${t.description || '(no description)'}\n  parameters: ${t.parameters}`);
+  return [
+    'The client tools below are available through the native `run_mcp` tool.',
+    'To call one, invoke `run_mcp` with JSON arguments: {"server_name":"mcp_client","tool_name":"mcp_client_<name>","args":{...}}.',
+    'Only use tools from this list; use the exact "<name>" from the list as tool_name after the mcp_client_ prefix.',
+    'Tools:',
+    ...lines,
+  ].join('\n');
+}
+
+function buildPrompt(chat, { hasHistory, tools }) {
+  const messages = Array.isArray(chat.messages) ? chat.messages : [];
+  const systems = messages.filter((m) => m?.role === 'system' || m?.role === 'developer').map((m) => partText(m.content)).filter(Boolean);
+  const lastUserIdx = messages.map((m) => m?.role).lastIndexOf('user');
+  let prompt = '';
+  let transcriptFallback = false;
+  if (hasHistory && lastUserIdx >= 0) {
+    prompt = partText(messages[lastUserIdx].content);
+    if (!prompt) prompt = '(empty message)';
+  } else {
+    const hasComplex = messages.some((m) => m?.role === 'assistant' || m?.role === 'tool');
+    if (hasComplex) {
+      transcriptFallback = true;
+      const parts = [];
+      for (const m of messages) {
+        if (!m) continue;
+        if (m.role === 'system' || m.role === 'developer') parts.push(`[system]\n${partText(m.content)}`);
+        else if (m.role === 'user') parts.push(`[user]\n${partText(m.content)}`);
+        else if (m.role === 'assistant') {
+          const txt = partText(m.content);
+          const calls = Array.isArray(m.tool_calls) ? `\n[tool_calls] ${JSON.stringify(m.tool_calls)}` : '';
+          parts.push(`[assistant]\n${txt}${calls}`);
+        } else if (m.role === 'tool') parts.push(`[tool result ${m.tool_call_id || ''}]\n${partText(m.content)}`);
+      }
+      prompt = `Continue this conversation from the transcript below. Reply to the latest message using the available tools if needed.\n\n${parts.join('\n\n')}`;
+    } else {
+      const users = messages.filter((m) => m?.role === 'user').map((m) => partText(m.content)).filter((x) => x !== '');
+      const userText = users.length ? users.join('\n\n') : partText(messages[messages.length - 1]?.content);
+      const sysText = systems.join('\n\n');
+      prompt = [sysText, userText].filter(Boolean).join('\n\n') || '(empty message)';
+    }
+  }
+  const tp = toolsPrompt(tools);
+  if (tp) prompt = `${tp}\n\n---\n\n${prompt}`;
+  const effortRaw = chat.reasoning_effort ?? chat.reasoningEffort ?? (chat.reasoning && typeof chat.reasoning === 'object' ? chat.reasoning.effort : undefined);
+  const directive = effortDirective(normalizeEffort(effortRaw));
+  if (directive) prompt = `${prompt}\n\n${directive}`;
+  const imageUrls = lastUserIdx >= 0 ? partImages(messages[lastUserIdx].content) : [];
+  return { prompt, transcriptFallback, imageUrls };
+}
+
+function nativeBody({ session, chat, model, prompt, tools, historyIds, conversationId, sessionId, requestSeq, images = [] }) {
+  const withTools = tools.length > 0;
+  const agentType = withTools ? 'builder_with_mcp_v3' : 'chat_v3';
+  const agentName = withTools ? 'Builder with MCP' : 'Chat';
+  const now = new Date();
+  const date = now.toISOString().slice(0, 10);
+  const workspace = process.env.TRAE_IDEA_WORKSPACE || process.cwd();
+  const vars = {
+    raw_input: prompt,
+    input: prompt,
+    workspace_folder: workspace,
+    agent_name: agentName,
+    agent_type: agentType,
+    powered_by: model,
+    date,
+    locale: 'zh-cn',
+    language_settings: 'zh-cn',
+    os_version: process.platform === 'win32' ? 'Windows 10 Pro' : os.platform(),
+    system_type: process.platform === 'win32' ? 'Windows' : process.platform,
+    current_time: now.toISOString().replace('T', ' ').slice(0, 19),
+    home_dir: HOME,
+    user_data_dir: path.join(HOME, '.marscode'),
+    unique_user_id: String(session.uid || ''),
+    finish_tool_name: withTools ? '' : 'finish',
+    brand: 'trae',
+    language: 'zh-cn',
+    enable_terminal_tool: 'false',
+    enable_plan_mode: 'false',
+  };
+  const body = {
+    function: withTools ? 'builder_v3' : 'chat_v3',
+    agent_type: agentType,
+    agent_id: agentType,
+    tunnel_id: '',
+    is_custom_model: false,
+    provider: '',
+    conversation_id: conversationId,
+    session_id: sessionId,
+    plugin_channel: session.pluginChannel,
+    user_id: String(session.uid || ''),
+    device_id: session.deviceId,
+    config_name: model,
+    model_name: model,
+    ide_version: session.ideVersion,
+    config_source: 1,
+    user_input: {
+      id: randomHex24(),
+      messages: [
+        { type: 'text', text_content: prompt },
+        ...images.map((dataUrl) => ({ type: 'image', image_id: dataUrl, context_id: randomUUID() })),
+      ],
+    },
+    history_id_list: historyIds || [],
+    missing_history: null,
+    available_tool_list: withTools ? tools.map((t) => `mcp_client_${t.name}`) : [],
+    mcp_tool_name: withTools ? { client: tools.map((t) => t.name) } : undefined,
+    mcp_tool_list: withTools
+      ? [{ server_name: 'client', defer_loading_server_name: 'mcp_client', description: '', tools: tools.map((t) => ({ name: t.name, full_label: `mcp_client_${t.name}`, description: t.description || '', input_schema: t.parameters })) }]
+      : undefined,
+    render_context: { variables: JSON.stringify(vars), references: {} },
+    request_seq: requestSeq || 1,
+    queue_id: null,
+    custom_agent_list: [],
+    agent_version: 'v3',
+    ab_info: null,
+    mode_type: 0,
+    custom_subagent_info: {},
+    extra_config: { use_legacy_agent: false, support_native_tool: true },
+    skill_list: [],
+    skill_list_changed: true,
+    agent_dsl: null,
+    agent_static_dsl_name: '',
+    access_type: 0,
+    is_remote_req: false,
+    cached_tool_groups: withTools ? { [model]: [] } : {},
+    enable_decouple_model_extra_config: true,
+    history_message_limit: 400,
+    raw_rules: [],
+    message_source: 'manual',
+    session_type: 'side_chat',
+    is_im_group_chat: false,
+  };
+  if (chat.max_tokens && Number.isFinite(Number(chat.max_tokens))) body.max_tokens = Math.min(Math.max(1, Math.floor(Number(chat.max_tokens))), 32000);
+  if (!withTools && typeof chat.temperature === 'number') body.temperature = chat.temperature;
+  return body;
+}
+
+async function postNative(endpoint, body, session, signal) {
+  let enc;
+  try {
+    enc = encryptBody(JSON.stringify(body));
+  } catch (e) {
+    return { error: { status: 500, message: `encrypt failed: ${e?.message ?? e}` } };
+  }
+  const headers = headersFor(session, true);
+  headers['x-request-pin'] = enc.requestPin;
+  headers['x-requested-at'] = enc.requestedAt;
+  let res;
+  try {
+    res = await fetch(`${BASE}/api/agent/v3/${endpoint}`, { method: 'POST', headers, body: enc.bodyBase64, ...(signal ? { signal } : {}) });
+  } catch (e) {
+    return { error: { status: 502, message: `Trae unreachable: ${e?.message ?? e}` } };
+  }
+  if (!res.ok) {
+    const t = await res.text().catch(() => '');
+    let msg = t.slice(0, 300);
+    try { const j = JSON.parse(t); msg = j.message || j.msg || j.Message || msg; } catch { /* ignore */ }
+    const status = res.status === 401 || res.status === 403 ? 401 : res.status === 429 ? 429 : 502;
+    return { error: { status, message: `Trae HTTP ${res.status}: ${msg}`, signIn: res.status === 401 ? 'expired' : undefined } };
+  }
+  const ct = res.headers.get('content-type') || '';
+  if (ct.includes('json') && !ct.includes('event-stream')) {
+    const t = await res.text();
+    let msg = t.slice(0, 300);
+    try { const j = JSON.parse(t); msg = j.message || j.msg || j.Message || msg; } catch { /* ignore */ }
+    return { error: { status: 502, message: `Trae answered JSON: ${msg}` } };
+  }
+  return { res };
+}
+
+async function peekNative(res) {
   const reader = res.body.getReader();
   const td = new TextDecoder();
   const dec = new SoloDecoder();
@@ -617,19 +659,19 @@ async function peekStream(res) {
     chunks.push(value);
     bytes += value.length;
     events = events.concat(dec.push(td.decode(value, { stream: true })));
-    const decided = events.some((raw) => { const ev = parseEvent(raw); return ev.event === 'error' || ANSWER_EVENTS.has(ev.event); });
-    if (decided || bytes >= 65536) break;
+    const decided = events.some((raw) => { const ev = parseEvent(raw); return ev.event === 'error' || ['task_created', 'model_config', 'thought', 'history'].includes(ev.event); });
+    if (decided || bytes >= 131072) break;
   }
   const errIdx = events.findIndex((raw) => parseEvent(raw).event === 'error');
-  const ansIdx = events.findIndex((raw) => ANSWER_EVENTS.has(parseEvent(raw).event));
-  if (errIdx >= 0 && (ansIdx < 0 || errIdx < ansIdx)) {
+  const okIdx = events.findIndex((raw) => ['task_created', 'model_config', 'thought', 'history'].includes(parseEvent(raw).event));
+  if (errIdx >= 0 && (okIdx < 0 || errIdx < okIdx)) {
     const d = parseEvent(events[errIdx]).data || {};
-    try { await reader.cancel(); } catch {}
+    try { await reader.cancel(); } catch { /* ignore */ }
     return { error: { code: d.code ?? d.Code, message: d.message || d.msg || d.Message || `Trae error ${d.code ?? ''}`.trim() } };
   }
   const body = new ReadableStream({
     start(controller) {
-      for (const c of chunks) { try { controller.enqueue(c); } catch {} }
+      for (const c of chunks) { try { controller.enqueue(c); } catch { /* ignore */ } }
       (async () => {
         try {
           for (;;) {
@@ -639,13 +681,188 @@ async function peekStream(res) {
           }
           controller.close();
         } catch (e) {
-          try { controller.error(e); } catch {}
+          try { controller.error(e); } catch { /* ignore */ }
         }
       })();
     },
-    cancel(reason) { try { reader.cancel(reason); } catch {} },
+    cancel(reason) { try { reader.cancel(reason); } catch { /* ignore */ } },
   });
   return { body };
+}
+
+function newAccumulator() {
+  return {
+    content: '',
+    reasoning: '',
+    toolCalls: [],
+    toolCallMap: new Map(),
+    historyIds: [],
+    conversationId: '',
+    taskId: '',
+    agentRunId: '',
+    usage: undefined,
+    error: null,
+    errorCode: undefined,
+    finish: 'stop',
+    modelConfig: null,
+  };
+}
+
+function absorbEvent(acc, rawEv, handlers = {}) {
+  const ev = parseEvent(rawEv);
+  const d = ev.data;
+  if (!d || typeof d !== 'object') return;
+  if (ev.event === 'error') {
+    acc.error = d.message || d.msg || d.Message || `Trae error ${d.code ?? d.Code ?? ''}`.trim();
+    acc.errorCode = d.code ?? d.Code;
+    return;
+  }
+  if (ev.event === 'task_created') {
+    acc.taskId = d.task_id || acc.taskId;
+    acc.agentRunId = d.agent_run_id || acc.agentRunId;
+    return;
+  }
+  if (ev.event === 'model_config') {
+    acc.modelConfig = d;
+    return;
+  }
+  if (ev.event === 'token_usage' || ev.event === 'usage') {
+    acc.usage = usageOf(d);
+    return;
+  }
+  if (ev.event === 'history') {
+    const hd = d.history_data || {};
+    const parsed = parseHistoryData(hd);
+    if (parsed.historyId && !acc.historyIds.includes(parsed.historyId)) acc.historyIds.push(parsed.historyId);
+    if (parsed.conversationId) acc.conversationId = parsed.conversationId;
+    const lastAssistant = [...parsed.raw].reverse().find((m) => m?.role === 'assistant');
+    if (lastAssistant) {
+      const t = assistantTextOfMessage(lastAssistant);
+      if (t && !acc.content) {
+        // Some chat_v3 variants only put the final text in history.
+        if (handlers.onHistoryText) handlers.onHistoryText(t);
+        else acc.content = t;
+      }
+    }
+    return;
+  }
+  if (ev.event === 'tool_call') {
+    const tc = nativeToolCallOf(d);
+    if (!tc) return;
+    const key = tc.nativeId || tc.id;
+    const existing = tc.nativeId ? acc.toolCallMap.get(key) : null;
+    if (existing) {
+      if (tc.arguments && tc.arguments !== '{}' && (!existing.arguments || tc.arguments.length >= existing.arguments.length)) {
+        existing.arguments = tc.arguments;
+        existing.name = tc.name || existing.name;
+      }
+      return;
+    }
+    const stored = { ...tc, index: acc.toolCalls.length };
+    acc.toolCalls.push(stored);
+    if (tc.nativeId) acc.toolCallMap.set(key, stored);
+    dbg('native-tool-call', { id: stored.id, nativeId: stored.nativeId, nativeName: stored.nativeName, name: stored.name, args: stored.arguments.slice(0, 300) });
+    return;
+  }
+  if (ev.event === 'thought' || ev.event === 'output' || ev.event === 'message' || ev.event === 'delta' || ev.event === 'content' || ev.event === 'text' || ev.event === 'answer') {
+    const reasoning = typeof d.reasoning_content === 'string' ? d.reasoning_content : '';
+    const content = typeof d.thought === 'string' ? d.thought : typeof d.content === 'string' ? d.content : typeof d.response === 'string' ? d.response : typeof d.text === 'string' ? d.text : '';
+    if (reasoning) {
+      acc.reasoning += reasoning;
+      handlers.onReasoning?.(reasoning);
+    }
+    if (content) {
+      acc.content += content;
+      handlers.onContent?.(content);
+    }
+  }
+}
+
+async function collectNative(res) {
+  const acc = newAccumulator();
+  const dec = new SoloDecoder();
+  const td = new TextDecoder();
+  const reader = res.body.getReader();
+  const consume = (events) => { for (const raw of events) absorbEvent(acc, raw); };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      consume(dec.push(td.decode(value, { stream: true })));
+      if (acc.error) break;
+    }
+    if (!acc.error) consume(dec.end());
+  } catch (e) {
+    acc.error = e?.message ?? String(e);
+    acc.errorCode = acc.errorCode ?? 0;
+  } finally {
+    try { await reader.cancel(); } catch { /* ignore */ }
+  }
+  if (acc.toolCalls.length) acc.finish = 'tool_calls';
+  return acc;
+}
+
+function streamNative(res, { id, model, created, includeUsage, acc, finalize }) {
+  const decoder = new SoloDecoder();
+  const td = new TextDecoder();
+  const enc = new TextEncoder();
+  let reader;
+  let closed = false;
+  let emittedToolCalls = false;
+  return new ReadableStream({
+    async start(controller) {
+      const send = (obj) => { if (!closed) { try { controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`)); } catch { closed = true; } } };
+      const sendDone = () => { if (!closed) { try { controller.enqueue(enc.encode('data: [DONE]\n\n')); } catch { closed = true; } } };
+      const chunk = (delta, finishReason) => send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: delta || {}, finish_reason: finishReason ?? null }] });
+      const handlers = {
+        onContent: (text) => chunk({ content: text }),
+        onReasoning: (text) => chunk({ reasoning_content: text }),
+      };
+      const emit = (events) => {
+        for (const raw of events) {
+          if (closed) return;
+          absorbEvent(acc, raw, handlers);
+          if (acc.error) break;
+        }
+      };
+      try {
+        reader = res.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (closed) return;
+          emit(decoder.push(td.decode(value, { stream: true })));
+          if (acc.error) break;
+        }
+        if (!acc.error && !closed) emit(decoder.end());
+      } catch (e) {
+        if (!closed) acc.error = e?.message ?? String(e);
+      }
+      if (!closed) {
+        if (acc.error) {
+          send({ error: { message: acc.error, type: [4008, 1005, 4011].includes(Number(acc.errorCode)) ? 'rate_limit_error' : 'api_error', code: acc.errorCode ?? null } });
+        } else {
+          if (acc.toolCalls.length) {
+            const calls = acc.toolCalls.map((tc, i) => ({ index: i, id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments || '{}' } }));
+            chunk({ tool_calls: calls });
+            emittedToolCalls = true;
+          }
+          chunk({}, emittedToolCalls ? 'tool_calls' : 'stop');
+          if (includeUsage && acc.usage) send({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: acc.usage });
+        }
+        try { finalize?.(acc); } catch { /* ignore */ }
+        if (acc.error) {
+          // error event already sent
+        }
+        sendDone();
+        if (!closed) { try { controller.close(); } catch { /* ignore */ } }
+      }
+    },
+    async cancel(reason) {
+      closed = true;
+      try { await reader?.cancel(reason); } catch { /* ignore */ }
+    },
+  });
 }
 
 export const TraeIdeaProvider = async () => ({
@@ -684,118 +901,141 @@ export const TraeIdeaProvider = async () => ({
           try { chat = JSON.parse(text); } catch { return jsonError(400, 'only JSON chat/completions requests are supported'); }
           const wantsStream = chat.stream === true;
           const includeUsage = chat?.stream_options?.include_usage === true;
-          dbg('request', { model: chat.model, stream: wantsStream, maxTokens: chat.max_tokens, messages: Array.isArray(chat.messages) ? chat.messages.length : 0, lastRoles: (chat.messages || []).slice(-3).map((m) => m?.role), tools: Array.isArray(chat.tools) ? chat.tools.length : 0, effort: chat.reasoning_effort ?? chat.reasoningEffort });
-          const body = buildChatBody(chat, req, session);
-          let enc;
-          try { enc = encryptBody(JSON.stringify(body)); } catch (e) { return jsonError(500, `encrypt failed: ${e?.message ?? e}`); }
-          const headers = headersFor(session, true);
-          headers['x-request-pin'] = enc.requestPin;
-          headers['x-requested-at'] = enc.requestedAt;
-          let res;
-          try {
-            res = await fetch(`${BASE}/api/agent/v3/llm_utils_chat`, { method: 'POST', headers, body: enc.bodyBase64, ...(init?.signal ? { signal: init.signal } : {}) });
-          } catch (e) {
-            return jsonError(502, `Trae unreachable: ${e?.message ?? e}`);
+          const model = String(chat.model || 'qwen-3.6-plus').trim();
+          const tools = chat.tool_choice === 'none' ? [] : normalizeTools(chat.tools);
+          const msgs = Array.isArray(chat.messages) ? chat.messages : [];
+          const key = stateKeyOf(req, init, chat, model);
+          let state = STATE.get(key);
+          const fp = fingerprintOf(chat);
+          if (state && state.model !== model) state = null;
+          if (state && state.lastFingerprint === fp && !msgs.some((m) => m?.role === 'tool')) {
+            // identical retry: start a fresh native conversation for clean output
+            state = null;
           }
-          if (!res.ok) {
-            const t = await res.text().catch(() => '');
-            let msg = t.slice(0, 300);
-            try { const j = JSON.parse(t); msg = j.message || j.msg || msg; } catch {}
-            return jsonError(res.status === 401 || res.status === 403 ? 401 : res.status === 429 ? 429 : 502, `Trae HTTP ${res.status}: ${msg}`, res.status === 401 ? 'expired' : undefined);
-          }
-          const ct = res.headers.get('content-type') || '';
-          if (ct.includes('json') && !ct.includes('event-stream')) {
-            const t = await res.text();
-            let msg = t.slice(0, 300);
-            try { const j = JSON.parse(t); msg = j.message || j.msg || msg; } catch {}
-            return jsonError(502, `Trae answered JSON: ${msg}`);
-          }
-          const id = `chatcmpl-${Date.now()}${Math.floor(Math.random() * 1000)}`;
-          const created = Math.floor(Date.now() / 1000);
-          const baseMaxTokens = Number.isFinite(chat.max_tokens) && chat.max_tokens > 0 ? Math.min(Math.floor(chat.max_tokens), 32000) : 16000;
-          const continuationFor = async (attempt, reasoning, strong) => {
-            const msgs = Array.isArray(chat.messages) ? [...chat.messages] : [];
-            msgs.push({ role: 'assistant', content: [{ type: 'text', text: '' }], reasoning_content: reasoning || '' });
-            msgs.push({ role: 'user', content: [{ type: 'text', text: strong ? CONTINUE_NUDGE_STRONG : CONTINUE_NUDGE }] });
-            const bumped = Math.min(baseMaxTokens * Math.pow(2, attempt), 64000);
-            return startUpstream({ messages: msgs, maxTokens: bumped });
-          };
-          const startUpstream = async (opts = {}, signal) => {
-            const b = buildChatBody(chat, req, session, opts);
-            const e = encryptBody(JSON.stringify(b));
-            const h = headersFor(session, true);
-            h['x-request-pin'] = e.requestPin;
-            h['x-requested-at'] = e.requestedAt;
-            const r = await fetch(`${BASE}/api/agent/v3/llm_utils_chat`, { method: 'POST', headers: h, body: e.bodyBase64, ...(signal ? { signal } : {}) });
-            if (!r.ok) {
-              const t = await r.text().catch(() => '');
-              throw new Error(`Trae HTTP ${r.status}: ${t.slice(0, 200)}`);
+          const toolMessages = msgs.filter((m) => m?.role === 'tool');
+          const pendingEntries = state?.pending ? [...state.pending.values()] : [];
+          const matchedToolResults = [];
+          if (pendingEntries.length) {
+            for (const p of pendingEntries) {
+              const tm = toolMessages.find((m) => String(m.tool_call_id || '') === p.id);
+              if (tm) matchedToolResults.push({ pending: p, content: partText(tm.content) });
             }
-            return r;
+          }
+          const useCommit = !!(state && matchedToolResults.length);
+          dbg('request', { model, stream: wantsStream, messages: msgs.length, tools: tools.length, effort: chat.reasoning_effort ?? chat.reasoningEffort, useCommit, hasState: !!state, stateHist: state?.historyIds?.length || 0 });
+
+          const applyAcc = (acc) => {
+            if (!state) {
+              state = { model, conversationId: acc.conversationId || randomHex24(), historyIds: [], pending: new Map(), lastFingerprint: fp, lastMsgCount: msgs.length };
+              STATE.set(key, state);
+              trimStates();
+            }
+            if (acc.conversationId) state.conversationId = acc.conversationId;
+            if (acc.taskId) state.taskId = acc.taskId;
+            if (acc.agentRunId) state.agentRunId = acc.agentRunId;
+            for (const hid of acc.historyIds) if (!state.historyIds.includes(hid)) state.historyIds.push(hid);
+            if (acc.toolCalls.length) {
+              state.pending = new Map();
+              for (const tc of acc.toolCalls) state.pending.set(tc.id, tc);
+            } else {
+              state.pending = new Map();
+            }
+            state.lastFingerprint = fp;
+            state.lastMsgCount = msgs.length;
+            return state;
           };
-          const collectNonStream = async (r) => {
-            const raw = await r.text();
-            const dec = new SoloDecoder();
-            const events = [...dec.push(raw), ...dec.end()].map(parseEvent);
-            const acc = { content: '', reasoning: '', finish: 'stop', u: undefined, toolCalls: [], th: new Thoughts(), error: null };
-            for (const ev of events) {
-              const d = ev.data;
-              if (!d) continue;
-              if (ev.event === 'error') { acc.error = d.message || d.msg || `Trae error ${d.code}`; acc.errorCode = d.code ?? d.Code; break; }
-              if (d.usage) acc.u = usageOf(d.usage);
-              if (ev.event === 'token_usage' || ev.event === 'usage') acc.u = usageOf(d);
-              if (ev.event === 'done') { acc.finish = d.finish_reason || acc.finish; continue; }
-              if (typeof d.response === 'string') acc.content += d.response;
-              if (typeof d.reasoning_content === 'string') { const x = acc.th.add(d.reasoning_content); if (x) acc.reasoning += x; }
-              for (const tc of toolCallsOf(d)) {
-                const i = Number.isFinite(tc.index) ? tc.index : 0;
-                const hit = acc.toolCalls.find((x) => (x.index ?? 0) === i);
-                if (!hit) acc.toolCalls.push({ ...tc });
-                else { if (tc.id) hit.id = tc.id; if (tc.function?.name) hit.function.name = tc.function.name; hit.function.arguments += tc.function?.arguments ?? ''; }
+
+          let upstreamRes;
+          let acc;
+          if (useCommit) {
+            const toolcallResults = matchedToolResults.map(({ pending, content }) => ({
+              agent_run_id: pending.agentRunId,
+              toolcall_id: pending.nativeId,
+              toolcall_name: pending.nativeName || 'run_mcp',
+              toolcall_resp: content || '(no output)',
+              toolcall_status: 'success',
+              toolcall_error_message: '',
+              is_truncated: null,
+            }));
+            const commitBody = {
+              conversation_id: state.conversationId,
+              task_id: state.taskId || '',
+              user_id: String(session.uid || ''),
+              toolcall_results: toolcallResults,
+              extra_context: null,
+              request_seq: 1,
+              queue_id: null,
+              access_type: 0,
+              is_remote_req: false,
+            };
+            const posted = await postNative('commit_toolcall_result', commitBody, session, init?.signal);
+            if (posted.error) return jsonError(posted.error.status, posted.error.message, posted.error.signIn);
+            upstreamRes = posted.res;
+            // remove answered pending entries; keep others if a multi-call batch was split
+            const answeredIds = new Set(matchedToolResults.map((x) => x.pending.id));
+            for (const pid of answeredIds) state.pending.delete(pid);
+          } else {
+            const hasHistory = !!(state && state.historyIds.length > 0 && msgs.some((m) => m?.role === 'user'));
+            const { prompt, transcriptFallback, imageUrls } = buildPrompt(chat, { hasHistory, tools });
+            let images = [];
+            if (imageUrls.length) {
+              try {
+                images = await resolveImages(imageUrls);
+              } catch (e) {
+                return jsonError(400, `image input failed: ${e?.message ?? e}`);
               }
             }
-            return acc;
-          };
-          if (!wantsStream) {
-            let acc = await collectNonStream(res);
-            if (acc.error) return jsonError(traeErrorStatus(acc.errorCode), acc.error, undefined, acc.errorCode);
-            for (let attempt = 1; attempt <= MAX_CONTINUATIONS && !acc.content && !acc.toolCalls.length && acc.reasoning; attempt++) {
-              try {
-                const r2 = await startUpstream({ messages: (() => {
-                  const msgs = Array.isArray(chat.messages) ? [...chat.messages] : [];
-                  msgs.push({ role: 'assistant', content: [{ type: 'text', text: '' }], reasoning_content: acc.reasoning });
-                  msgs.push({ role: 'user', content: [{ type: 'text', text: attempt > 1 ? CONTINUE_NUDGE_STRONG : CONTINUE_NUDGE }] });
-                  return msgs;
-                })(), maxTokens: Math.min(baseMaxTokens * Math.pow(2, attempt), 64000) }, init?.signal);
-                const next = await collectNonStream(r2);
-                if (next.error) break;
-                acc = { ...next, reasoning: acc.reasoning + (next.reasoning || '') };
-              } catch { break; }
+            if (transcriptFallback && state) {
+              // stale state cannot continue this transcript shape; start fresh
+              state = null;
             }
-            if (!acc.content && !acc.toolCalls.length) {
-              acc.content = acc.reasoning ? WATCHDOG_FALLBACK_TEXT : '';
-            }
-            if (acc.toolCalls.length) acc.finish = 'tool_calls';
-            const message = { role: 'assistant', content: acc.content || (acc.toolCalls.length ? null : '') };
-            if (acc.reasoning) message.reasoning_content = acc.reasoning;
-            if (acc.toolCalls.length) message.tool_calls = acc.toolCalls.map((c) => ({ ...(c.id ? { id: c.id } : {}), type: 'function', function: c.function }));
-            return new Response(JSON.stringify({ id, object: 'chat.completion', created, model: chat.model || body.model, choices: [{ index: 0, message, finish_reason: acc.finish }], ...(acc.u ? { usage: acc.u } : {}) }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+            const conversationId = state?.conversationId || randomHex24();
+            const historyIds = state?.historyIds ? [...state.historyIds] : [];
+            const body = nativeBody({
+              session,
+              chat,
+              model,
+              prompt,
+              tools,
+              historyIds,
+              conversationId,
+              sessionId: randomHex24(),
+              requestSeq: 1,
+              images,
+            });
+            dbg('native-request', { endpoint: 'create_agent_task', model, agent_type: body.agent_type, tools: tools.length, history: historyIds.length, promptChars: prompt.length, promptHead: prompt.slice(0, 180) });
+            const posted = await postNative('create_agent_task', body, session, init?.signal);
+            if (posted.error) return jsonError(posted.error.status, posted.error.message, posted.error.signIn);
+            upstreamRes = posted.res;
           }
-          const onContinue = async ({ reasoning, attempt }) => {
-            try {
-              const r2 = await continuationFor(attempt, reasoning, attempt > 1);
-              return { body: r2.body };
-            } catch (e) {
-              dbg('continue-error', { attempt, error: e?.message ?? String(e) });
-              return null;
+
+          const id = `chatcmpl-${Date.now()}${Math.floor(Math.random() * 1000)}`;
+          const created = Math.floor(Date.now() / 1000);
+
+          if (!wantsStream) {
+            acc = await collectNative(upstreamRes);
+            if (acc.error) {
+              dbg('nonstream-error', { code: acc.errorCode, message: acc.error });
+              return jsonError(traeErrorStatus(acc.errorCode), acc.error, undefined, acc.errorCode);
             }
-          };
-          const peeked = await peekStream(res);
+            applyAcc(acc);
+            if (!acc.content && !acc.toolCalls.length && acc.reasoning) acc.content = '';
+            const message = { role: 'assistant', content: acc.toolCalls.length ? (acc.content || null) : acc.content };
+            if (acc.reasoning) message.reasoning_content = acc.reasoning;
+            if (acc.toolCalls.length) message.tool_calls = acc.toolCalls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments || '{}' } }));
+            return new Response(JSON.stringify({ id, object: 'chat.completion', created, model, choices: [{ index: 0, message, finish_reason: acc.toolCalls.length ? 'tool_calls' : 'stop' }], ...(acc.usage ? { usage: acc.usage } : {}) }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+          }
+
+          const peeked = await peekNative(upstreamRes);
           if (peeked.error) {
             dbg('stream-open-error', { code: peeked.error.code, message: peeked.error.message });
             return jsonError(traeErrorStatus(peeked.error.code), peeked.error.message, undefined, peeked.error.code);
           }
-          return new Response(streamOpenAi(peeked.body, { id, model: chat.model || body.model, created, includeUsage, onContinue }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
+          const acc2 = newAccumulator();
+          const finalize = (finishedAcc) => {
+            applyAcc(finishedAcc);
+          };
+          return new Response(streamNative(peeked.body, { id, model, created, includeUsage, acc: acc2, finalize }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
         },
       };
     },
