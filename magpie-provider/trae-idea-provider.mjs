@@ -128,10 +128,18 @@ function headersFor(session, stream) {
   };
 }
 
-function jsonError(status, message, signIn) {
+function traeErrorStatus(code) {
+  const c = Number(code) || 0;
+  if (c === 4011 || c === 4008 || c === 1005 || c === 429) return 429;
+  if (c === 4001 || c === 400) return 400;
+  if (c === 401 || c === 403) return 401;
+  return 502;
+}
+
+function jsonError(status, message, signIn, code) {
   const headers = { 'content-type': 'application/json' };
   if (signIn) headers['X-Magpie-Sign-In'] = signIn;
-  return new Response(JSON.stringify({ error: { message, type: status === 429 ? 'rate_limit_error' : 'api_error', code: null } }), { status, headers });
+  return new Response(JSON.stringify({ error: { message, type: status === 429 ? 'rate_limit_error' : 'api_error', code: code ?? null } }), { status, headers });
 }
 
 function uuidOf(s) {
@@ -593,6 +601,53 @@ function streamOpenAi(upstream, { id, model, created, includeUsage, onContinue, 
   });
 }
 
+// Read enough of an upstream SSE body to know whether it opens with an error
+// event. Trae answers rate limits with HTTP 200 + `event: error`, so without
+// this peek the client only sees a 200 and an error string inside the stream.
+async function peekStream(res) {
+  const reader = res.body.getReader();
+  const td = new TextDecoder();
+  const dec = new SoloDecoder();
+  const chunks = [];
+  let events = [];
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) { events = events.concat(dec.end()); break; }
+    chunks.push(value);
+    bytes += value.length;
+    events = events.concat(dec.push(td.decode(value, { stream: true })));
+    const decided = events.some((raw) => { const ev = parseEvent(raw); return ev.event === 'error' || ANSWER_EVENTS.has(ev.event); });
+    if (decided || bytes >= 65536) break;
+  }
+  const errIdx = events.findIndex((raw) => parseEvent(raw).event === 'error');
+  const ansIdx = events.findIndex((raw) => ANSWER_EVENTS.has(parseEvent(raw).event));
+  if (errIdx >= 0 && (ansIdx < 0 || errIdx < ansIdx)) {
+    const d = parseEvent(events[errIdx]).data || {};
+    try { await reader.cancel(); } catch {}
+    return { error: { code: d.code ?? d.Code, message: d.message || d.msg || d.Message || `Trae error ${d.code ?? ''}`.trim() } };
+  }
+  const body = new ReadableStream({
+    start(controller) {
+      for (const c of chunks) { try { controller.enqueue(c); } catch {} }
+      (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            controller.enqueue(value);
+          }
+          controller.close();
+        } catch (e) {
+          try { controller.error(e); } catch {}
+        }
+      })();
+    },
+    cancel(reason) { try { reader.cancel(reason); } catch {} },
+  });
+  return { body };
+}
+
 export const TraeIdeaProvider = async () => ({
   config: async (cfg) => {
     cfg.provider ??= {};
@@ -686,7 +741,7 @@ export const TraeIdeaProvider = async () => ({
             for (const ev of events) {
               const d = ev.data;
               if (!d) continue;
-              if (ev.event === 'error') { acc.error = d.message || `Trae error ${d.code}`; break; }
+              if (ev.event === 'error') { acc.error = d.message || d.msg || `Trae error ${d.code}`; acc.errorCode = d.code ?? d.Code; break; }
               if (d.usage) acc.u = usageOf(d.usage);
               if (ev.event === 'token_usage' || ev.event === 'usage') acc.u = usageOf(d);
               if (ev.event === 'done') { acc.finish = d.finish_reason || acc.finish; continue; }
@@ -703,7 +758,7 @@ export const TraeIdeaProvider = async () => ({
           };
           if (!wantsStream) {
             let acc = await collectNonStream(res);
-            if (acc.error) return jsonError(502, acc.error);
+            if (acc.error) return jsonError(traeErrorStatus(acc.errorCode), acc.error, undefined, acc.errorCode);
             for (let attempt = 1; attempt <= MAX_CONTINUATIONS && !acc.content && !acc.toolCalls.length && acc.reasoning; attempt++) {
               try {
                 const r2 = await startUpstream({ messages: (() => {
@@ -735,7 +790,12 @@ export const TraeIdeaProvider = async () => ({
               return null;
             }
           };
-          return new Response(streamOpenAi(res.body, { id, model: chat.model || body.model, created, includeUsage, onContinue }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
+          const peeked = await peekStream(res);
+          if (peeked.error) {
+            dbg('stream-open-error', { code: peeked.error.code, message: peeked.error.message });
+            return jsonError(traeErrorStatus(peeked.error.code), peeked.error.message, undefined, peeked.error.code);
+          }
+          return new Response(streamOpenAi(peeked.body, { id, model: chat.model || body.model, created, includeUsage, onContinue }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
         },
       };
     },
