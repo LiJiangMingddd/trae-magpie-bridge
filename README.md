@@ -70,17 +70,18 @@ provider 使用与 TRAE IDEA 插件相同的原生 agent 协议调用 `https://a
 - 请求体 AES-256-GCM 加密，字段与 IDEA 插件一致（`x-request-pin` / `x-requested-at`；见 `lib/crypto.mjs`）；
 - 上游返回 SSE 事件，provider 把 `thought`（`reasoning_content` 思考增量、`thought` 正文增量）、`tool_call`、`token_usage`、`history`、`error` 转成 OpenAI 流式/非流式响应；
 - 会话状态（`conversation_id`、`history_id_list`、待提交的 tool call）保存在 Magpie 进程内存（LRU 200），重启 Magpie 后工具调用中的 pending 状态会丢失，请新开对话；
-- **本仓库不包含任何密钥 / token 明文**。token 在每次请求时动态解析（见下节），所以 **关掉 IDEA、停掉桥接服务后仍然可用**，直到 token 过期。
+- **本仓库不包含任何密钥 / token 明文**。token 在每次请求时动态解析（见下节），所以拿到有效 token 后，**关掉 IDEA、停掉桥接服务后仍然可用**，直到 token 过期。
 
 ### 登录态解析（运行时动态获取，不写入仓库）
 
-`trae-idea-provider.mjs` 的 `pickSession()` 每次请求时动态收集可用来源，并优先使用桥接捕获的 IDEA 会话（与其 device id 配对，原生接口接受度最好）；否则选到期时间最晚的其他 token：
+`trae-idea-provider.mjs` 的 `pickSession()` 每次请求时动态收集可用来源；**每个来源使用自己的客户端 profile**（不会把浏览器登录 token 和捕获的 device id 混用），并优先使用桥接捕获的 IDEA 会话：
 
-1. **桥接捕获的 IDEA 插件会话**：`~/.trae-magpie-bridge/idea-session.json`（由 `agent-bridge.mjs` 在插件请求经过时写入，60 秒节流，不在仓库内）；
-2. 环境变量 `TRAE_IDEA_TOKEN`（可选，覆盖用）；
-3. **Magpie 自己的 Trae 登录**：`~/.config/magpie/plugin-auth.json` 里 `trae-cn` / `trae-cn#*` 的 `access`（Magpie 会自动续期）。
+1. **桥接捕获的 IDEA 插件会话**：`~/.trae-magpie-bridge/idea-session.json`（由 `agent-bridge.mjs` 在插件请求经过时写入，60 秒节流，不在仓库内）；带捕获的 `deviceId` / `appId` / `ideVersion` / `pluginChannel` 等完整请求头信息；
+2. 环境变量 `TRAE_IDEA_TOKEN`（可选，覆盖用）；使用默认客户端 profile（`deviceId='0'`，IDEA `1.7.0.10`）；
+3. **Magpie 自己的 Trae 登录**：`~/.config/magpie/plugin-auth.json` 里 `trae-cn` / `trae-cn#*` 的 `access`（Magpie 会自动续期）；同样使用默认客户端 profile。
 
-> token 是 JWT，payload `exp` 即到期时间（约 15 天）。
+> 2026-12-23 实测：以上三种来源（捕获的 IDEA 原生 token、Magpie `trae-cn` 浏览器登录 token）都能调原生 `create_agent_task` 返回 200。
+> token 是 Cloud-IDE-JWT，payload `exp` 即到期时间（约 15 天）。
 > 全部来源都没有可用 token 时，provider 返回 `401 X-Magpie-Sign-In: expired`；
 > 重新用 Magpie 登录 `trae-cn`、设置 `TRAE_IDEA_TOKEN`，或开着桥接重开 IDEA 即可恢复。
 
@@ -93,11 +94,14 @@ provider 使用与 TRAE IDEA 插件相同的原生 agent 协议调用 `https://a
 magpie plugin add <repo>\magpie-provider
 magpie plugin list          # 应看到：trae-idea (Trae (JetBrains IDEA), 17 models)  signed in
 
-# 2) 登录态：插件是 keyless（API key 固定占位 "idea"，不是密钥），如果界面/CLI 没有自动写入，
-#    在 Magpie 里关闭再打开该插件（或重启 Magpie）即可刷新状态；必要时才在
+# 2) 准备 Trae 登录态（任选其一，provider 运行时动态读取，不需要写进仓库）：
+#    - Magpie 登录 Trae CN：magpie plugin login trae-cn
+#    - 或设置环境变量 TRAE_IDEA_TOKEN=<Cloud-IDE-JWT>
+#    - 或完成下面「能力 B」并让 IDEA 插件走一次桥接，自动捕获
+#      ~/.trae-magpie-bridge/idea-session.json
+#    插件本身是 keyless（API key 固定占位 "idea"，不是密钥）；如果界面显示未登录，
+#    在 Magpie 里关闭再打开该插件（或重启 Magpie）刷新状态；必要时才在
 #    ~/.config/magpie/plugin-auth.json 补 "trae-idea": { "type": "api", "key": "idea" }。
-#    Trae 的 token 不需要你填：provider 运行时会自动从 IDEA 会话 / TRAE_IDEA_TOKEN /
-#    magpie 的 trae-cn 登录动态读取。
 
 # 3) 暴露全部 17 个模型
 magpie provider models trae-idea all
@@ -156,7 +160,7 @@ provider 会把上游 `event: error` 映射为真实的 HTTP 状态码，不再�
 - `4001/400/5100000` → `400`；
 - `401/403` → `401`；其余 → `502`。
 
-历史备注：早期 provider 使用的 `llm_utils_chat/chat_v3` 通道曾遇到 4011 限流；现已切到原生 `create_agent_task` 通道，`trae-idea` 未配置自动 fallback（`magpie provider fallback trae-idea none`）。
+历史备注：早期 provider 使用的 `llm_utils_chat/chat_v3` 通道会稳定返回 4011 限流（多账号、多模型、多 token 均如此）；现已切到原生 `create_agent_task` 通道（无 tools 用 `chat_v3`，带 tools 用 `builder_with_mcp_v3`），`trae-idea` 未配置自动 fallback（`magpie provider fallback trae-idea none`）。如果你的日志仍显示请求 `/api/agent/v3/llm_utils_chat`，说明加载的仍是旧版 `trae-idea-provider.mjs`（例如 GitHub 旧 `main`），更新仓库并重启 Magpie。
 
 ### 17 个模型与上下文窗口
 
@@ -200,6 +204,7 @@ curl http://127.0.0.1:3425/v1/chat/completions -H "Authorization: Bearer magpie"
 ```
 
 已实测：`trae-idea/qwen-3.6-plus` 非流式与流式均返回 200；带图片的请求（data URL / http URL）能正确识别图片内容；带工具调用时能完成 tool_call → role:tool → 继续回答的完整链路。
+2026-12-23 复测：`DeepSeek-V4-Flash` 在捕获 IDEA 会话、仅 `plugin-auth.json` 的 `trae-cn` 浏览器登录 token（无 `idea-session.json`）两种情况下均返回 HTTP 200。
 
 ---
 
@@ -301,7 +306,7 @@ copy backup\codeverse-common-2.6.1.8.patched.jar "$env:APPDATA\JetBrains\Intelli
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `trae-idea` 返回 401 `X-Magpie-Sign-In: expired` | 所有可用 token 都过期/被吊销：重新用 Magpie 登录 `trae-cn`，或设 `TRAE_IDEA_TOKEN`，或开着桥接重开 IDEA 让它重新捕获 |
+| `trae-idea` 返回 401 `X-Magpie-Sign-In: expired` | 所有可用 token 都过期/被吊销：重新用 Magpie 登录 `trae-cn`，或设 `TRAE_IDEA_TOKEN`，或开着桥接重开 IDEA 让它重新捕获；检查 `plugin-auth.json` 中 token 的 `exp` 是否已过期 |
 | `trae-idea` 返回 403 `model ... is not one of the models ticked` | 该模型没在 Magpie 里暴露：`magpie provider models trae-idea all`（或 `+<模型名>`） |
 | agent 的模型列表里没有 `trae-idea/*` | 该 agent 被 `visible` 限定了家族：`magpie visible <agent> ...,trae-idea` |
 | provider 显示 not signed in | 在 `~/.config/magpie/plugin-auth.json` 补 `"trae-idea": {"type":"api","key":"idea"}`，再关闭/打开该插件 |
@@ -312,7 +317,7 @@ copy backup\codeverse-common-2.6.1.8.patched.jar "$env:APPDATA\JetBrains\Intelli
 | 插件自动升级后 IDEA 不再走本地代理 / boot_config 的 domain 变回 `https://a0ai.marscode.cn` | 插件升级替换了 `codeverse-common-*.jar`，需对新 jar 重新执行 `PatchBootConfig` 并重新改 boot_config（见「安装步骤」） |
 | 改了 `static-models.json` 后 `/v1/models` 还是旧 context | Magpie 网关进程会缓存插件模型：重启 Magpie 进程（`magpie.exe gui agents`），或重新加载插件后再 `magpie provider models trae-idea all` |
 | Magpie 里选了 `trae-idea` 的思考强度但感觉没差别 | Trae 上游没有原生 `reasoning_effort`（发了也会被忽略），档位由 provider 转成提示词脚手架；低档对强制推理模型仍可能输出 reasoning |
-| `trae-idea` 返回 `We're sorry, your requests have exceeded the rate limit` / 4011 | Trae 上游按 IP/设备/账号限流；provider 会映射为真实 HTTP 429，等限流解除或换可用账号/登录态 |
+| `trae-idea` 返回 `We're sorry, your requests have exceeded the rate limit` / 4011 | 先确认日志里的请求端点是 `/api/agent/v3/create_agent_task` 而不是旧版 `/api/agent/v3/llm_utils_chat`；旧通道会稳定 4011，需更新到原生 provider 并重启 Magpie。新通道若仍 4011，则是 Trae 上游限流，provider 映射为 HTTP 429 |
 | `trae-idea` 工具调用第二轮报错/丢上下文 | 工具调用状态保存在 Magpie 进程内存；请勿在 tool_call 与 role:tool 回传之间重启 Magpie；重启后新开会话重试 |
 | 图片发给 `trae-idea` 后模型看不到 | 确认 Magpie 已重启加载新版 provider（支持 `image_url` / `input_image` / Anthropic `source.base64` / http(s) URL）；让 provider 下载 http 图片失败时看 `TRAE_IDEA_DEBUG=1` 日志；纯文本模型请换支持图片的模型 |
 | 纯文本模型（不支持多模态）收到图片怎么办 | 建议改用 `static-models.json` 中 `images: true` 的模型；Magpie 侧也可配置 `visionModel` 链路先用视觉模型生成描述再交给纯文本模型 |
@@ -321,7 +326,7 @@ copy backup\codeverse-common-2.6.1.8.patched.jar "$env:APPDATA\JetBrains\Intelli
 
 ## 安全说明
 
-- 仓库内**不含任何密钥 / token 明文**：`trae-idea-provider.mjs` 在每次请求时动态读取 `TRAE_IDEA_TOKEN` / `~/.config/magpie/plugin-auth.json`（`trae-cn*`）/ `~/.trae-magpie-bridge/idea-session.json`。
+- 仓库内**不含任何密钥 / token 明文**：`trae-idea-provider.mjs` 在每次请求时动态读取 `~/.trae-magpie-bridge/idea-session.json` / `TRAE_IDEA_TOKEN` / `~/.config/magpie/plugin-auth.json`（`trae-cn*`），每个来源使用各自的客户端 profile。
 - 运行时文件 `~/.trae-magpie-bridge/idea-session.json`、`~/.config/magpie/plugin-auth.json`、`logs/`、`data/state.json` 含账号登录态或对话内容，已被 `.gitignore` 忽略，**不要提交或分享**。
 - `logs/exchanges/` 下的 `create_agent_task` 解密请求包含对话内容与本地路径，仅用于本机排查，已被 `.gitignore` 忽略。
 - `backup/` 里是原始插件文件与 boot_config 备份，已被 `.gitignore` 忽略，可用于回滚。

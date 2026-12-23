@@ -16,3 +16,4 @@ backup/
 *.class
 node_modules/
 tmp/
+.idea/

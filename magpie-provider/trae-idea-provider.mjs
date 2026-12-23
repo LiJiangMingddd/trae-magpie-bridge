@@ -3,12 +3,12 @@
 // encrypted the same way the IDEA plugin encrypts them (AES-256-GCM).
 //
 // No credential is stored in this repository. The Cloud-IDE-JWT is read at
-// request time, in this order, from the first source that holds a usable one:
-//   1. TRAE_IDEA_TOKEN (environment variable)
-//   2. magpie's own Trae sign-in (~/.config/magpie/plugin-auth.json, keys
-//      "trae-cn" / "trae-cn#*"), which magpie keeps refreshed
-//   3. the IDEA plugin session captured at runtime by agent-bridge.mjs into
+// request time; each source is paired with its own client profile:
+//   1. the IDEA plugin session captured at runtime by agent-bridge.mjs into
 //      ~/.trae-magpie-bridge/idea-session.json (or <repo>/data/idea-session.json)
+//   2. TRAE_IDEA_TOKEN (environment variable)
+//   3. magpie's own Trae sign-in (~/.config/magpie/plugin-auth.json, keys
+//      "trae-cn" / "trae-cn#*"), which magpie keeps refreshed
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -79,15 +79,29 @@ function magpieTraeTokens() {
   return out;
 }
 
+function clientProfile(captured) {
+  return {
+    deviceId: (captured && captured.deviceId) || '0',
+    appId: (captured && captured.appId) || CLIENT.appId,
+    appVersion: (captured && captured.appVersion) || CLIENT.appVersion,
+    ideVersion: (captured && captured.ideVersion) || CLIENT.ideVersion,
+    ideVersionCode: (captured && captured.ideVersionCode) || CLIENT.ideVersionCode,
+    appVersionCode: (captured && captured.appVersionCode) || CLIENT.appVersionCode,
+    pluginChannel: (captured && captured.pluginChannel) || CLIENT.pluginChannel,
+    ideVersionType: (captured && captured.ideVersionType) || CLIENT.ideVersionType,
+    trafficType: (captured && captured.trafficType) || CLIENT.trafficType,
+  };
+}
+
 // pickSession returns a usable Cloud-IDE-JWT and the client headers to send
 // with it. Returns null when nothing usable is available.
 function pickSession() {
   const captured = readCapturedSession();
   const candidates = [];
   const envTok = String(process.env.TRAE_IDEA_TOKEN || '').trim();
-  if (envTok) candidates.push({ token: envTok, expires: expiresOf(envTok), source: 'env:TRAE_IDEA_TOKEN' });
-  for (const t of magpieTraeTokens()) candidates.push(t);
-  if (captured) candidates.push({ token: captured.token, expires: expiresOf(captured.token), source: 'idea-session' });
+  if (envTok) candidates.push({ token: envTok, expires: expiresOf(envTok), source: 'env:TRAE_IDEA_TOKEN', profile: clientProfile() });
+  for (const t of magpieTraeTokens()) candidates.push({ ...t, profile: clientProfile() });
+  if (captured) candidates.push({ token: captured.token, expires: expiresOf(captured.token), source: 'idea-session', profile: clientProfile(captured) });
   const now = Date.now();
   const usable = candidates.filter((c) => c.token && c.expires > now + 60000);
   // The bridge-captured IDEA token is paired with the captured device id and
@@ -101,15 +115,7 @@ function pickSession() {
     expires: chosen.expires || 0,
     source: chosen.source,
     uid: String(chosen.uid || payload?.data?.id || payload?.user_id || payload?.id || payload?.sub || ''),
-    deviceId: (captured && captured.deviceId) || '0',
-    appId: (captured && captured.appId) || CLIENT.appId,
-    appVersion: (captured && captured.appVersion) || CLIENT.appVersion,
-    ideVersion: (captured && captured.ideVersion) || CLIENT.ideVersion,
-    ideVersionCode: (captured && captured.ideVersionCode) || CLIENT.ideVersionCode,
-    appVersionCode: (captured && captured.appVersionCode) || CLIENT.appVersionCode,
-    pluginChannel: (captured && captured.pluginChannel) || CLIENT.pluginChannel,
-    ideVersionType: (captured && captured.ideVersionType) || CLIENT.ideVersionType,
-    trafficType: (captured && captured.trafficType) || CLIENT.trafficType,
+    ...chosen.profile,
   };
 }
 
