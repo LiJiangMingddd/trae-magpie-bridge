@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { encryptBody } from '../lib/crypto.mjs';
+import { mergeToolArguments, resolveToolCallView, currentTurnHistoryToolCalls, isRunMcpName } from './lib/tool-merge.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROVIDER = 'trae-idea';
@@ -432,24 +433,16 @@ function nativeToolCallOf(d) {
   if (!rawName && !rawArgs) return null;
   let name = rawName;
   let args = rawArgs || '{}';
-  if (rawName === 'run_mcp' || rawName.endsWith('run_mcp')) {
-    try {
-      const obj = JSON.parse(rawArgs || '{}');
-      const inner = String(obj.tool_name || obj.toolName || obj.name || '').trim();
-      if (inner) name = inner.replace(/^mcp_client_/, '');
-      const a = obj.args ?? obj.arguments ?? {};
-      args = typeof a === 'string' ? a : JSON.stringify(a);
-    } catch {
-      // keep raw run_mcp args if incomplete
-    }
-  }
-  name = name.replace(/^mcp_client_/, '');
+  const view = resolveToolCallView({ nativeName: rawName, rawArguments: rawArgs });
+  name = view.name;
+  args = view.arguments;
   const toolcallId = String(d.toolcall_id || d.id || '').trim();
   return {
     id: toolcallId ? (toolcallId.startsWith('call_') ? toolcallId : `call_${toolcallId}`) : `call_${randomHex24()}`,
     nativeId: toolcallId,
     agentRunId: String(d.agent_run_id || ''),
-    nativeName: rawName || name,
+    nativeName: rawName,
+    rawArguments: rawArgs || '{}',
     name: name || 'unknown_tool',
     arguments: args,
     requireLocalExecution: d.require_local_execution !== false,
@@ -741,6 +734,7 @@ function absorbEvent(acc, rawEv, handlers = {}) {
     const parsed = parseHistoryData(hd);
     if (parsed.historyId && !acc.historyIds.includes(parsed.historyId)) acc.historyIds.push(parsed.historyId);
     if (parsed.conversationId) acc.conversationId = parsed.conversationId;
+    applyHistoryToolCalls(acc, parsed.raw, String(d.agent_run_id || hd.agent_run_id || ''));
     const lastAssistant = [...parsed.raw].reverse().find((m) => m?.role === 'assistant');
     if (lastAssistant) {
       const t = assistantTextOfMessage(lastAssistant);
@@ -756,17 +750,23 @@ function absorbEvent(acc, rawEv, handlers = {}) {
     const tc = nativeToolCallOf(d);
     if (!tc) return;
     const key = tc.nativeId || tc.id;
-    const existing = tc.nativeId ? acc.toolCallMap.get(key) : null;
+    const existing = (tc.nativeId ? acc.toolCallMap.get(key) : null)
+      || acc.toolCalls.find((t) => (tc.nativeId && t.nativeId === tc.nativeId) || t.id === tc.id);
     if (existing) {
-      if (tc.arguments && tc.arguments !== '{}' && (!existing.arguments || tc.arguments.length >= existing.arguments.length)) {
-        existing.arguments = tc.arguments;
-        existing.name = tc.name || existing.name;
-      }
+      const mergedRaw = mergeToolArguments(existing.rawArguments ?? existing.arguments, tc.rawArguments ?? tc.arguments);
+      existing.rawArguments = mergedRaw;
+      if ((!existing.nativeName || existing.nativeName === 'unknown_tool') && tc.nativeName) existing.nativeName = tc.nativeName;
+      if (!existing.agentRunId && tc.agentRunId) existing.agentRunId = tc.agentRunId;
+      const view = resolveToolCallView({ nativeName: existing.nativeName, fallbackName: existing.name, rawArguments: mergedRaw });
+      if (view.name !== 'unknown_tool' || existing.name === 'unknown_tool') existing.name = view.name;
+      existing.arguments = view.arguments;
+      dbg('native-tool-call-merge', { id: existing.id, nativeId: existing.nativeId, name: existing.name, args: existing.arguments.slice(0, 300) });
       return;
     }
     const stored = { ...tc, index: acc.toolCalls.length };
     acc.toolCalls.push(stored);
-    if (tc.nativeId) acc.toolCallMap.set(key, stored);
+    if (tc.nativeId) acc.toolCallMap.set(tc.nativeId, stored);
+    acc.toolCallMap.set(stored.id, stored);
     dbg('native-tool-call', { id: stored.id, nativeId: stored.nativeId, nativeName: stored.nativeName, name: stored.name, args: stored.arguments.slice(0, 300) });
     return;
   }
@@ -781,6 +781,95 @@ function absorbEvent(acc, rawEv, handlers = {}) {
       acc.content += content;
       handlers.onContent?.(content);
     }
+  }
+}
+
+function applyHistoryToolCalls(acc, rawMessages, agentRunId = '') {
+  const hcs = currentTurnHistoryToolCalls(rawMessages);
+  if (!hcs.length) return;
+  acc.historyAppliedIds ??= new Set();
+  const planned = hcs.map((hc) => {
+    const normId = hc.id ? (hc.id.startsWith('call_') ? hc.id : `call_${hc.id}`) : '';
+    let target = null;
+    if (hc.id) {
+      target = acc.toolCalls.find((t) => t.nativeId === hc.id || t.id === hc.id || t.id === normId) || acc.toolCallMap.get(hc.id) || null;
+    }
+    return { hc, target };
+  });
+  const claimed = new Set(planned.map((p) => p.target).filter(Boolean));
+  for (const item of planned) {
+    if (item.target) continue;
+    if (acc.toolCalls.length) {
+      const byPos = item.hc.index !== undefined ? acc.toolCalls[item.hc.index] : undefined;
+      if (byPos && !claimed.has(byPos) && (!byPos.nativeId || !item.hc.id || byPos.nativeId === item.hc.id) && !byPos.historyAuthoritative) {
+        item.target = byPos;
+        claimed.add(byPos);
+        continue;
+      }
+    }
+    // hcs comes only from the last current-turn assistant message with tool_calls.
+    // Missing streamed events for those calls are backfilled, never duplicated by id.
+    const dedupeKey = item.hc.id || `pos:${item.hc.index}:${item.hc.rawName}`;
+    if (!acc.historyAppliedIds.has(dedupeKey)) {
+      item.addNew = true;
+      acc.historyAppliedIds.add(dedupeKey);
+    }
+  }
+
+  for (const { hc, target, addNew } of planned) {
+    if (!target && !addNew) continue;
+    const nativeName = hc.rawName || target?.nativeName || '';
+    const existingRaw = target ? (target.rawArguments ?? target.arguments) : '';
+    const mergedRaw = mergeToolArguments(existingRaw, hc.rawArgs);
+    // history arguments are authoritative when they parse as a complete JSON object
+    // (or run_mcp envelope whose inner args parse completely).
+    const authoritative = isCompleteToolArgs(hc.rawArgs, nativeName) && hc.partial == null;
+    const finalRaw = authoritative ? hc.rawArgs : mergedRaw;
+    const finalView = resolveToolCallView({ nativeName, fallbackName: target?.name, rawArguments: finalRaw });
+    if (target) {
+      if (!target.nativeId && hc.id) target.nativeId = hc.id;
+      if (nativeName) target.nativeName = nativeName;
+      if (finalView.name !== 'unknown_tool' || target.name === 'unknown_tool') target.name = finalView.name;
+      target.arguments = finalView.arguments || '{}';
+      target.rawArguments = finalRaw || '{}';
+      target.historyAuthoritative = authoritative;
+      if (hc.id) acc.toolCallMap.set(target.nativeId || hc.id, target);
+      acc.toolCallMap.set(target.id, target);
+    } else {
+      const toolcallId = hc.id || '';
+      const id = toolcallId ? (toolcallId.startsWith('call_') ? toolcallId : `call_${toolcallId}`) : `call_${randomHex24()}`;
+      const stored = {
+        id,
+        nativeId: toolcallId,
+        agentRunId,
+        nativeName: nativeName || finalView.name,
+        rawArguments: finalRaw || '{}',
+        name: finalView.name,
+        arguments: finalView.arguments || '{}',
+        requireLocalExecution: true,
+        historyAuthoritative: authoritative,
+        index: acc.toolCalls.length,
+      };
+      acc.toolCalls.push(stored);
+      if (stored.nativeId) acc.toolCallMap.set(stored.nativeId, stored);
+      acc.toolCallMap.set(stored.id, stored);
+    }
+  }
+}
+
+function isCompleteToolArgs(rawArgs, nativeName) {
+  try {
+    const obj = JSON.parse(rawArgs || '{}');
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    if (isRunMcpName(nativeName) || obj.tool_name || obj.toolName) {
+      const inner = obj.args ?? obj.arguments;
+      if (inner === undefined) return true;
+      if (typeof inner === 'string') { JSON.parse(inner || '{}'); return true; }
+      return !!inner && typeof inner === 'object';
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -955,7 +1044,7 @@ export const TraeIdeaProvider = async () => ({
           let acc;
           if (useCommit) {
             const toolcallResults = matchedToolResults.map(({ pending, content }) => ({
-              agent_run_id: pending.agentRunId,
+              agent_run_id: pending.agentRunId || state.agentRunId || '',
               toolcall_id: pending.nativeId,
               toolcall_name: pending.nativeName || 'run_mcp',
               toolcall_resp: content || '(no output)',
@@ -1056,3 +1145,7 @@ export const TraeIdeaProvider = async () => ({
     async models(provider) { return provider.models; },
   },
 });
+
+// Plain namespace object (not a plugin function / no .server) so magpie's
+// plugin host ignores it when iterating exported plugin factories.
+export const __testing = { newAccumulator, absorbEvent, collectNative, nativeToolCallOf, mergeToolArguments, resolveToolCallView };
