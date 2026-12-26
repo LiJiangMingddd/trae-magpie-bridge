@@ -14,7 +14,8 @@
     "context": 116000,
     "output": 16000,
     "images": true,
-    "note": "upstream currently returns 3003 model service unavailable"
+    "disabled": true,
+    "note": "upstream times out (40s no response); disabled until upstream recovers"
   },
   {
     "id": "Doubao-Seed-Code",
@@ -38,8 +39,7 @@
     "fn": "chat_v3",
     "context": 116000,
     "output": 16000,
-    "images": false,
-    "note": "upstream currently returns 3003 model service unavailable"
+    "images": false
   },
   {
     "id": "glm-5.1",
@@ -127,8 +127,7 @@
     "fn": "chat_v3",
     "context": 116000,
     "output": 16000,
-    "images": false,
-    "note": "upstream currently returns 3003 model service unavailable"
+    "images": false
   },
   {
     "id": "glm-4.6",

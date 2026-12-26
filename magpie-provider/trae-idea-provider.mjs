@@ -17,6 +17,38 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { encryptBody } from '../lib/crypto.mjs';
 import { mergeToolArguments, resolveToolCallView, currentTurnHistoryToolCalls, isRunMcpName } from './lib/tool-merge.mjs';
+import {
+  normalizeToolChoice,
+  disableParallel,
+  normalizeTools,
+  applyToolChoiceToResponse,
+  satisfiesToolChoice,
+  buildToolDirectives,
+  filterToolsForChoice,
+  readMaxTokens,
+  readStopSequences,
+  applyOutputLimits,
+  buildCommitToolResult,
+  buildTranscriptPrompt,
+} from './lib/request-policy.mjs';
+import {
+  createThinkState,
+  pushThinkText,
+  absorbThoughtContent,
+  absorbHistoryText,
+  flushPendingThoughtTags,
+  extractToolCallsFromMarkup,
+  stripToolMarkupText,
+} from './lib/content-filter.mjs';
+import { partText, partImages } from './lib/message-utils.mjs';
+import {
+  getHeaderValue,
+  resolveWorkDir,
+  sessionIdentityOf,
+  findCompatibleState,
+  hashMessageList,
+  fullMessageFingerprint,
+} from './lib/session-state.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROVIDER = 'trae-idea';
@@ -24,7 +56,12 @@ const BASE = 'https://a0ai.marscode.cn';
 const HOME = process.env.USERPROFILE || process.env.HOME || os.homedir();
 const HOME_SESSION_FILE = path.join(HOME, '.trae-magpie-bridge', 'idea-session.json');
 const REPO_SESSION_FILE = path.resolve(__dirname, '..', 'data', 'idea-session.json');
-const MAGPIE_AUTH_FILE = path.join(HOME, '.config', 'magpie', 'plugin-auth.json');
+const MAGPIE_AUTH_FILES = [
+  path.resolve(__dirname, '..', '..', 'magpie', 'data', 'plugin-auth.json'),
+  path.resolve(__dirname, '..', '..', '..', 'magpie', 'data', 'plugin-auth.json'),
+  'D:\\github\\magpie\\data\\plugin-auth.json',
+  path.join(HOME, '.config', 'magpie', 'plugin-auth.json'),
+];
 const STATIC_MODELS = JSON.parse(fs.readFileSync(path.join(__dirname, 'lib', 'static-models.json'), 'utf8'));
 const USER_AGENT = 'TraeClient/TTNet';
 
@@ -69,13 +106,27 @@ function readCapturedSession() {
   return null;
 }
 
+function normalizeExpiry(value, token) {
+  let exp = Number(value) || 0;
+  if (exp > 0 && exp < 1e12) exp *= 1000;
+  return exp || expiresOf(token);
+}
+
 function magpieTraeTokens() {
-  const auth = readJson(MAGPIE_AUTH_FILE);
-  if (!auth || typeof auth !== 'object') return [];
   const out = [];
-  for (const [key, v] of Object.entries(auth)) {
-    if (!/^trae-cn(#|$)/.test(key) || !v || !v.access) continue;
-    out.push({ token: String(v.access), uid: v.uid ?? v.accountId, expires: Number(v.expires) || expiresOf(v.access), source: `magpie:${key}` });
+  const seen = new Set();
+  const candidates = [...(process.env.MAGPIE_AUTH_FILE ? [process.env.MAGPIE_AUTH_FILE] : []), ...MAGPIE_AUTH_FILES];
+  for (const file of candidates) {
+    if (!file) continue;
+    const auth = readJson(file);
+    if (!auth || typeof auth !== 'object') continue;
+    for (const [key, v] of Object.entries(auth)) {
+      if (!/^trae-cn(#|$)/.test(key) || !v || !v.access) continue;
+      const tok = String(v.access);
+      if (seen.has(tok)) continue;
+      seen.add(tok);
+      out.push({ token: tok, uid: v.uid ?? v.accountId, expires: normalizeExpiry(v.expires, tok), source: `magpie:${key}` });
+    }
   }
   return out;
 }
@@ -157,75 +208,7 @@ function jsonError(status, message, signIn, code) {
   return new Response(JSON.stringify({ error: { message, type: status === 429 ? 'rate_limit_error' : 'api_error', code: code ?? null } }), { status, headers });
 }
 
-function uuidOf(s) {
-  const b = Buffer.from(createHash('sha256').update(s).digest().subarray(0, 16));
-  b[6] = (b[6] & 0x0f) | 0x40;
-  b[8] = (b[8] & 0x3f) | 0x80;
-  const h = b.toString('hex');
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-}
-
 const randomHex24 = () => randomBytes(12).toString('hex');
-
-function imageUrlFromPart(p) {
-  const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
-  const objUrl = (v) => {
-    if (typeof v === 'string') return str(v);
-    if (v && typeof v === 'object') return str(v.url) || str(v.image_url) || str(v.image_id) || str(v.imageId);
-    return null;
-  };
-  const bare = (v, media) => {
-    const s = str(v);
-    if (!s) return null;
-    if (/^(data:|https?:\/\/)/i.test(s)) return s;
-    if (/^[A-Za-z0-9+/=\s]+$/.test(s) && s.length > 64) return `data:${media || 'image/png'};base64,${s.replace(/\s+/g, '')}`;
-    return null;
-  };
-  if (p.source && typeof p.source === 'object') {
-    const src = p.source;
-    if (src.type === 'base64' && str(src.data)) {
-      return `data:${src.media_type || src.mediaType || 'image/png'};base64,${String(src.data).replace(/\s+/g, '')}`;
-    }
-    if (str(src.url)) return str(src.url);
-  }
-  const direct = objUrl(p.image_url) || objUrl(p.imageUrl) || objUrl(p.url) || objUrl(p.image_id) || objUrl(p.imageId);
-  if (direct) return direct;
-  if (str(p.data)) return bare(p.data, p.media_type || p.mediaType || p.mime_type || p.mimeType);
-  if (typeof p.image_url === 'string' || typeof p.image_url === 'object') return null;
-  return null;
-}
-
-function normalizeContent(content) {
-  if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : [];
-  if (!Array.isArray(content)) {
-    const s = content == null ? '' : String(content);
-    return s ? [{ type: 'text', text: s }] : [];
-  }
-  const out = [];
-  for (const p of content) {
-    if (typeof p === 'string') {
-      if (p) out.push({ type: 'text', text: p });
-      continue;
-    }
-    if (!p || typeof p !== 'object') continue;
-    const type = String(p.type || '').toLowerCase();
-    if (type === 'text' || type === 'input_text') {
-      const t = typeof p.text === 'string' ? p.text : '';
-      if (t) out.push({ type: 'text', text: t });
-      continue;
-    }
-    if (type === 'image_url' || type === 'input_image' || type === 'image') {
-      const url = imageUrlFromPart(p);
-      if (url) out.push({ type: 'image', url });
-      continue;
-    }
-    if (!type && typeof p.text === 'string' && p.text) out.push({ type: 'text', text: p.text });
-  }
-  return out;
-}
-
-const partText = (content) => normalizeContent(content).filter((p) => p.type === 'text').map((p) => p.text).join('');
-const partImages = (content) => normalizeContent(content).filter((p) => p.type === 'image').map((p) => p.url);
 
 async function resolveImageUrl(raw) {
   let u = String(raw || '').trim();
@@ -266,33 +249,6 @@ async function resolveImages(list) {
   for (const raw of list || []) {
     const v = await resolveImageUrl(raw);
     if (v) out.push(v);
-  }
-  return out;
-}
-
-function reasoningOf(m) {
-  if (!m || typeof m !== 'object') return '';
-  if (typeof m.reasoning_content === 'string') return m.reasoning_content;
-  if (typeof m.reasoning === 'string') return m.reasoning;
-  let r = '';
-  if (Array.isArray(m.content)) {
-    for (const p of m.content) {
-      if (!p || typeof p !== 'object') continue;
-      const t = String(p.type || '').toLowerCase();
-      if ((t === 'reasoning' || t === 'thinking') && typeof p.text === 'string') r += p.text;
-    }
-  }
-  return r;
-}
-
-function normalizeTools(tools) {
-  if (!Array.isArray(tools) || !tools.length) return [];
-  const out = [];
-  for (const t of tools) {
-    const f = t?.function ?? t;
-    if (!f || !f.name) continue;
-    let p = f.parameters;
-    out.push({ name: String(f.name), description: String(f.description ?? ''), parameters: typeof p === 'string' ? p : JSON.stringify(p ?? {}) });
   }
   return out;
 }
@@ -339,20 +295,6 @@ const DEBUG_FILE = path.join(os.tmpdir(), 'trae-idea-debug.jsonl');
 function dbg(tag, extra) {
   if (!DEBUG) return;
   try { fs.appendFileSync(DEBUG_FILE, JSON.stringify({ t: new Date().toISOString(), tag, ...extra }) + '\n'); } catch {}
-}
-
-function headerValue(req, init, name) {
-  const lower = name.toLowerCase();
-  const h = init?.headers;
-  if (h) {
-    if (typeof h.get === 'function') {
-      const v = h.get(name) || h.get(lower);
-      if (v) return String(v);
-    } else {
-      for (const k of Object.keys(h)) if (k.toLowerCase() === lower) return String(h[k] ?? '');
-    }
-  }
-  return req?.headers?.get?.(name) || req?.headers?.get?.(lower) || '';
 }
 
 class SoloDecoder {
@@ -451,25 +393,13 @@ function nativeToolCallOf(d) {
 
 const STATE = new Map();
 const MAX_STATES = 200;
+const INTERNAL_NATIVE_TOOLS = new Set(['finish', 'agent_finish', 'ReplyUser', 'NotifyUser', 'response_to_user']);
 
 function trimStates() {
   while (STATE.size > MAX_STATES) {
     const first = STATE.keys().next().value;
     STATE.delete(first);
   }
-}
-
-function stateKeyOf(req, init, chat, model) {
-  const header = headerValue(req, init, 'x-magpie-session') || headerValue(req, init, 'x-magpie-trae-session');
-  const msgs = Array.isArray(chat.messages) ? chat.messages : [];
-  const sys = msgs.find((m) => m?.role === 'system' || m?.role === 'developer');
-  const firstUser = msgs.find((m) => m?.role === 'user');
-  const base = `${model}|${String(header || '').slice(0, 128)}|${partText(sys?.content).slice(0, 300)}|${partText(firstUser?.content).slice(0, 800)}`;
-  return uuidOf(base);
-}
-
-function fingerprintOf(chat) {
-  return createHash('sha1').update(JSON.stringify(chat.messages || [])).digest('hex');
 }
 
 function toolsPrompt(tools) {
@@ -479,63 +409,59 @@ function toolsPrompt(tools) {
     'The client tools below are available through the native `run_mcp` tool.',
     'To call one, invoke `run_mcp` with JSON arguments: {"server_name":"mcp_client","tool_name":"mcp_client_<name>","args":{...}}.',
     'Only use tools from this list; use the exact "<name>" from the list as tool_name after the mcp_client_ prefix.',
+    'Do NOT call native built-in tools like Shell, RunCommand, LS, etc. directly; always route client tool calls through `run_mcp`.',
     'Tools:',
     ...lines,
   ].join('\n');
 }
 
-function buildPrompt(chat, { hasHistory, tools }) {
+function buildPrompt(chat, { hasHistory, tools, mode = 'create' } = {}) {
   const messages = Array.isArray(chat.messages) ? chat.messages : [];
   const systems = messages.filter((m) => m?.role === 'system' || m?.role === 'developer').map((m) => partText(m.content)).filter(Boolean);
   const lastUserIdx = messages.map((m) => m?.role).lastIndexOf('user');
   let prompt = '';
   let transcriptFallback = false;
-  if (hasHistory && lastUserIdx >= 0) {
+  let imageUrls = [];
+  if (mode === 'history' && hasHistory && lastUserIdx >= 0) {
     prompt = partText(messages[lastUserIdx].content);
     if (!prompt) prompt = '(empty message)';
+    imageUrls = partImages(messages[lastUserIdx].content);
+  } else if (mode === 'transcript' || messages.some((m) => m?.role === 'assistant' || m?.role === 'tool')) {
+    transcriptFallback = true;
+    const tr = buildTranscriptPrompt(messages);
+    prompt = tr.prompt;
+    imageUrls = tr.imageUrls;
   } else {
-    const hasComplex = messages.some((m) => m?.role === 'assistant' || m?.role === 'tool');
-    if (hasComplex) {
-      transcriptFallback = true;
-      const parts = [];
-      for (const m of messages) {
-        if (!m) continue;
-        if (m.role === 'system' || m.role === 'developer') parts.push(`[system]\n${partText(m.content)}`);
-        else if (m.role === 'user') parts.push(`[user]\n${partText(m.content)}`);
-        else if (m.role === 'assistant') {
-          const txt = partText(m.content);
-          const calls = Array.isArray(m.tool_calls) ? `\n[tool_calls] ${JSON.stringify(m.tool_calls)}` : '';
-          parts.push(`[assistant]\n${txt}${calls}`);
-        } else if (m.role === 'tool') parts.push(`[tool result ${m.tool_call_id || ''}]\n${partText(m.content)}`);
-      }
-      prompt = `Continue this conversation from the transcript below. Reply to the latest message using the available tools if needed.\n\n${parts.join('\n\n')}`;
-    } else {
-      const users = messages.filter((m) => m?.role === 'user').map((m) => partText(m.content)).filter((x) => x !== '');
-      const userText = users.length ? users.join('\n\n') : partText(messages[messages.length - 1]?.content);
-      const sysText = systems.join('\n\n');
-      prompt = [sysText, userText].filter(Boolean).join('\n\n') || '(empty message)';
-    }
+    const users = messages.filter((m) => m?.role === 'user').map((m) => partText(m.content)).filter((x) => x !== '');
+    const userText = users.length ? users[users.length - 1] : partText(messages[messages.length - 1]?.content);
+    const sysText = systems.join('\n\n');
+    prompt = [sysText, userText].filter(Boolean).join('\n\n') || '(empty message)';
+    imageUrls = lastUserIdx >= 0 ? partImages(messages[lastUserIdx].content) : [];
   }
   const tp = toolsPrompt(tools);
   if (tp) prompt = `${tp}\n\n---\n\n${prompt}`;
   const effortRaw = chat.reasoning_effort ?? chat.reasoningEffort ?? (chat.reasoning && typeof chat.reasoning === 'object' ? chat.reasoning.effort : undefined);
   const directive = effortDirective(normalizeEffort(effortRaw));
   if (directive) prompt = `${prompt}\n\n${directive}`;
-  const imageUrls = lastUserIdx >= 0 ? partImages(messages[lastUserIdx].content) : [];
+  const policyDir = buildToolDirectives(chat, tools);
+  if (policyDir) prompt = `${prompt}\n\n${policyDir}`;
   return { prompt, transcriptFallback, imageUrls };
 }
 
-function nativeBody({ session, chat, model, prompt, tools, historyIds, conversationId, sessionId, requestSeq, images = [] }) {
+function nativeBody({ session, chat, model, prompt, tools, historyIds, conversationId, sessionId, requestSeq, images = [], workspace }) {
   const withTools = tools.length > 0;
   const agentType = withTools ? 'builder_with_mcp_v3' : 'chat_v3';
   const agentName = withTools ? 'Builder with MCP' : 'Chat';
   const now = new Date();
   const date = now.toISOString().slice(0, 10);
-  const workspace = process.env.TRAE_IDEA_WORKSPACE || process.cwd();
+  const noParallel = disableParallel(chat);
   const vars = {
     raw_input: prompt,
     input: prompt,
     workspace_folder: workspace,
+    workspace_folders: workspace,
+    workspace_path: workspace,
+    work_dir: workspace,
     agent_name: agentName,
     agent_type: agentType,
     powered_by: model,
@@ -548,7 +474,9 @@ function nativeBody({ session, chat, model, prompt, tools, historyIds, conversat
     home_dir: HOME,
     user_data_dir: path.join(HOME, '.marscode'),
     unique_user_id: String(session.uid || ''),
-    finish_tool_name: withTools ? '' : 'finish',
+    finish_tool_name: 'finish',
+    response_can_be_text: true,
+    enable_parallel_tool_calling: !noParallel,
     brand: 'trae',
     language: 'zh-cn',
     enable_terminal_tool: 'false',
@@ -592,7 +520,7 @@ function nativeBody({ session, chat, model, prompt, tools, historyIds, conversat
     ab_info: null,
     mode_type: 0,
     custom_subagent_info: {},
-    extra_config: { use_legacy_agent: false, support_native_tool: true },
+    extra_config: { use_legacy_agent: false, support_native_tool: true, ...(noParallel ? { disable_parallel_agent: true } : {}) },
     skill_list: [],
     skill_list_changed: true,
     agent_dsl: null,
@@ -607,16 +535,54 @@ function nativeBody({ session, chat, model, prompt, tools, historyIds, conversat
     session_type: 'side_chat',
     is_im_group_chat: false,
   };
-  if (chat.max_tokens && Number.isFinite(Number(chat.max_tokens))) body.max_tokens = Math.min(Math.max(1, Math.floor(Number(chat.max_tokens))), 32000);
+  const maxTok = readMaxTokens(chat);
+  if (maxTok !== undefined) body.max_tokens = maxTok;
   if (!withTools && typeof chat.temperature === 'number') body.temperature = chat.temperature;
   return body;
 }
 
-async function postNative(endpoint, body, session, signal) {
+class IdleWatchdog {
+  constructor(ms = 90000, externalSignal) {
+    this.ms = ms;
+    this.controller = new AbortController();
+    this.timedOut = false;
+    this.timer = null;
+    this.externalSignal = externalSignal;
+    this.onExternal = () => { this.stopTimer(); try { this.controller.abort(externalSignal?.reason); } catch { /* ignore */ } };
+    if (externalSignal) {
+      if (externalSignal.aborted) this.onExternal();
+      else externalSignal.addEventListener('abort', this.onExternal, { once: true });
+    }
+    this.touch();
+  }
+  get signal() { return this.controller.signal; }
+  stopTimer() { if (this.timer) { clearTimeout(this.timer); this.timer = null; } }
+  touch() {
+    if (this.controller.signal.aborted) return;
+    this.stopTimer();
+    if (this.ms > 0) {
+      this.timer = setTimeout(() => {
+        this.timedOut = true;
+        try { this.controller.abort(); } catch { /* ignore */ }
+      }, this.ms);
+      if (typeof this.timer.unref === 'function') this.timer.unref();
+    }
+  }
+  clear() {
+    this.stopTimer();
+    this.externalSignal?.removeEventListener?.('abort', this.onExternal);
+  }
+}
+
+const idleTimeoutMs = () => Number(process.env.TRAE_IDEA_IDLE_TIMEOUT_MS || 90000);
+
+async function postNative(endpoint, body, session, signal, watchdog) {
+  const wd = watchdog || new IdleWatchdog(idleTimeoutMs(), signal);
   let enc;
   try {
     enc = encryptBody(JSON.stringify(body));
   } catch (e) {
+    wd.clear();
     return { error: { status: 500, message: `encrypt failed: ${e?.message ?? e}` } };
   }
   const headers = headersFor(session, true);
@@ -624,12 +590,16 @@ async function postNative(endpoint, body, session, signal) {
   headers['x-requested-at'] = enc.requestedAt;
   let res;
   try {
-    res = await fetch(`${BASE}/api/agent/v3/${endpoint}`, { method: 'POST', headers, body: enc.bodyBase64, ...(signal ? { signal } : {}) });
+    res = await fetch(`${BASE}/api/agent/v3/${endpoint}`, { method: 'POST', headers, body: enc.bodyBase64, signal: wd.signal });
   } catch (e) {
+    const timedOut = wd.timedOut;
+    wd.clear();
+    if (timedOut) return { error: { status: 504, message: 'Trae upstream idle timeout before response headers' } };
     return { error: { status: 502, message: `Trae unreachable: ${e?.message ?? e}` } };
   }
   if (!res.ok) {
     const t = await res.text().catch(() => '');
+    wd.clear();
     let msg = t.slice(0, 300);
     try { const j = JSON.parse(t); msg = j.message || j.msg || j.Message || msg; } catch { /* ignore */ }
     const status = res.status === 401 || res.status === 403 ? 401 : res.status === 429 ? 429 : 502;
@@ -638,14 +608,16 @@ async function postNative(endpoint, body, session, signal) {
   const ct = res.headers.get('content-type') || '';
   if (ct.includes('json') && !ct.includes('event-stream')) {
     const t = await res.text();
+    wd.clear();
     let msg = t.slice(0, 300);
     try { const j = JSON.parse(t); msg = j.message || j.msg || j.Message || msg; } catch { /* ignore */ }
     return { error: { status: 502, message: `Trae answered JSON: ${msg}` } };
   }
-  return { res };
+  wd.touch();
+  return { res, watchdog: wd };
 }
 
-async function peekNative(res) {
+async function peekNative(res, watchdog) {
   const reader = res.body.getReader();
   const td = new TextDecoder();
   const dec = new SoloDecoder();
@@ -653,7 +625,18 @@ async function peekNative(res) {
   let events = [];
   let bytes = 0;
   for (;;) {
-    const { done, value } = await reader.read();
+    watchdog?.touch();
+    let done, value;
+    try {
+      ({ done, value } = await reader.read());
+    } catch (e) {
+      if (watchdog?.timedOut) {
+        watchdog.clear();
+        return { error: { code: 504, message: 'Trae upstream idle timeout while opening stream' } };
+      }
+      throw e;
+    }
+    watchdog?.touch();
     if (done) { events = events.concat(dec.end()); break; }
     chunks.push(value);
     bytes += value.length;
@@ -666,6 +649,7 @@ async function peekNative(res) {
   if (errIdx >= 0 && (okIdx < 0 || errIdx < okIdx)) {
     const d = parseEvent(events[errIdx]).data || {};
     try { await reader.cancel(); } catch { /* ignore */ }
+    watchdog?.clear();
     return { error: { code: d.code ?? d.Code, message: d.message || d.msg || d.Message || `Trae error ${d.code ?? ''}`.trim() } };
   }
   const body = new ReadableStream({
@@ -674,17 +658,20 @@ async function peekNative(res) {
       (async () => {
         try {
           for (;;) {
+            watchdog?.touch();
             const { done, value } = await reader.read();
             if (done) break;
             controller.enqueue(value);
           }
+          watchdog?.clear();
           controller.close();
         } catch (e) {
+          watchdog?.clear();
           try { controller.error(e); } catch { /* ignore */ }
         }
       })();
     },
-    cancel(reason) { try { reader.cancel(reason); } catch { /* ignore */ } },
+    cancel(reason) { watchdog?.clear(); try { reader.cancel(reason); } catch { /* ignore */ } },
   });
   return { body };
 }
@@ -693,6 +680,10 @@ function newAccumulator() {
   return {
     content: '',
     reasoning: '',
+    thoughtContent: '',
+    historyText: '',
+    emittedText: '',
+    thinkState: createThinkState(),
     toolCalls: [],
     toolCallMap: new Map(),
     historyIds: [],
@@ -734,21 +725,49 @@ function absorbEvent(acc, rawEv, handlers = {}) {
     const parsed = parseHistoryData(hd);
     if (parsed.historyId && !acc.historyIds.includes(parsed.historyId)) acc.historyIds.push(parsed.historyId);
     if (parsed.conversationId) acc.conversationId = parsed.conversationId;
-    applyHistoryToolCalls(acc, parsed.raw, String(d.agent_run_id || hd.agent_run_id || ''));
-    const lastAssistant = [...parsed.raw].reverse().find((m) => m?.role === 'assistant');
-    if (lastAssistant) {
+    // Subagent histories belong to a different agent_run_id: never mix their tool
+    // calls or assistant text into the foreground run.
+    const evRunId = String(d.agent_run_id || hd.agent_run_id || '');
+    if (acc.agentRunId && evRunId && evRunId !== acc.agentRunId) return;
+    const source = String(hd.source || d.source || '');
+    applyHistoryToolCalls(acc, parsed.raw, evRunId);
+    // Only take assistant text AFTER the latest user/tool boundary (i.e. produced
+    // in this run, not echoed history from previous turns).
+    let lastBoundaryIdx = -1;
+    for (let i = parsed.raw.length - 1; i >= 0; i--) {
+      const role = parsed.raw[i]?.role;
+      if (role && role !== 'assistant') { lastBoundaryIdx = i; break; }
+    }
+    let lastAssistant = null;
+    for (let i = parsed.raw.length - 1; i > lastBoundaryIdx; i--) {
+      const m = parsed.raw[i];
+      if (m?.role === 'assistant' && m.agent_run_id !== undefined && evRunId && String(m.agent_run_id) !== evRunId) continue;
+      if (m?.role === 'assistant') { lastAssistant = m; break; }
+    }
+    if (lastAssistant && source !== 'user_input') {
       const t = assistantTextOfMessage(lastAssistant);
-      if (t && !acc.content) {
-        // Some chat_v3 variants only put the final text in history.
-        if (handlers.onHistoryText) handlers.onHistoryText(t);
-        else acc.content = t;
-      }
+      // If tool_calls exist for this turn and history assistant text is only
+      // pre-tool narration, keep it (valid assistant message content).
+      if (t) absorbHistoryText(acc, t, handlers);
     }
     return;
   }
   if (ev.event === 'tool_call') {
     const tc = nativeToolCallOf(d);
     if (!tc) return;
+    // Never surface native control tools to the client (except run_mcp wrapper
+    // which resolveToolCallView unwraps into its inner client tool name).
+    const rawToolName = String(tc.nativeName || tc.name || '').trim();
+    if (INTERNAL_NATIVE_TOOLS.has(rawToolName) || INTERNAL_NATIVE_TOOLS.has(tc.name)) {
+      dbg('skip-internal-tool', { name: rawToolName, id: tc.id });
+      return;
+    }
+    if (isRunMcpName(rawToolName) && (tc.name === 'unknown_tool' || INTERNAL_NATIVE_TOOLS.has(tc.name))) {
+      // Incomplete run_mcp fragment: keep buffering raw fragments so later pieces
+      // and history can recover the inner client tool name, but hold unknown IDs
+      // from client exposure (final filter handles exposure).
+      dbg('hold-unresolved-run_mcp', { id: tc.id, argsLen: (tc.rawArguments || '').length });
+    }
     const key = tc.nativeId || tc.id;
     const existing = (tc.nativeId ? acc.toolCallMap.get(key) : null)
       || acc.toolCalls.find((t) => (tc.nativeId && t.nativeId === tc.nativeId) || t.id === tc.id);
@@ -778,10 +797,21 @@ function absorbEvent(acc, rawEv, handlers = {}) {
       handlers.onReasoning?.(reasoning);
     }
     if (content) {
-      acc.content += content;
-      handlers.onContent?.(content);
+      // minimax-m2.7 and some models embed <think>...</think> inside thought body.
+      const split = pushThinkText(acc.thinkState, content);
+      if (split.reasoning) {
+        acc.reasoning += split.reasoning;
+        handlers.onReasoning?.(split.reasoning);
+      }
+      if (split.content) absorbThoughtContent(acc, split.content, handlers);
     }
   }
+}
+
+function finalizeAccumulator(acc, handlers = {}) {
+  flushPendingThoughtTags(acc, handlers);
+  if (!acc.content && acc.historyText) acc.content = acc.historyText;
+  return acc;
 }
 
 function applyHistoryToolCalls(acc, rawMessages, agentRunId = '') {
@@ -873,49 +903,162 @@ function isCompleteToolArgs(rawArgs, nativeName) {
   }
 }
 
-async function collectNative(res) {
-  const acc = newAccumulator();
+async function collectNative(res, acc = newAccumulator(), watchdog, earlyStop) {
   const dec = new SoloDecoder();
   const td = new TextDecoder();
   const reader = res.body.getReader();
-  const consume = (events) => { for (const raw of events) absorbEvent(acc, raw); };
+  const consume = (events) => {
+    for (const raw of events) {
+      absorbEvent(acc, raw);
+      if (!acc.error && !acc.toolCalls.length && earlyStop?.(acc)) {
+        acc.earlyStoppedByLimit = true;
+        return;
+      }
+    }
+  };
   try {
     for (;;) {
+      watchdog?.touch();
       const { done, value } = await reader.read();
       if (done) break;
+      watchdog?.touch();
       consume(dec.push(td.decode(value, { stream: true })));
-      if (acc.error) break;
+      if (acc.error || acc.earlyStoppedByLimit) break;
     }
-    if (!acc.error) consume(dec.end());
+    if (!acc.error && !acc.earlyStoppedByLimit) consume(dec.end());
   } catch (e) {
-    acc.error = e?.message ?? String(e);
-    acc.errorCode = acc.errorCode ?? 0;
+    if (watchdog?.timedOut) {
+      acc.error = 'Trae upstream idle timeout during stream (no data received)';
+      acc.errorCode = 504;
+    } else {
+      acc.error = e?.message ?? String(e);
+      acc.errorCode = acc.errorCode ?? 0;
+    }
   } finally {
     try { await reader.cancel(); } catch { /* ignore */ }
+    watchdog?.clear();
   }
+  finalizeAccumulator(acc);
   if (acc.toolCalls.length) acc.finish = 'tool_calls';
   return acc;
 }
 
-function streamNative(res, { id, model, created, includeUsage, acc, finalize }) {
+function streamBufferedResult({ id, model, created, includeUsage, acc, chat, finalize }) {
+  const enc = new TextEncoder();
+  const pieceSize = 48;
+  return new ReadableStream({
+    start(controller) {
+      const send = (obj) => { try { controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`)); } catch { /* ignore */ } };
+      const chunk = (delta, finishReason) => send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: delta || {}, finish_reason: finishReason ?? null }] });
+      if (acc.reasoning) {
+        for (let i = 0; i < acc.reasoning.length; i += 200) chunk({ reasoning_content: acc.reasoning.slice(i, i + 200) });
+      }
+      if (acc.content) {
+        for (let i = 0; i < acc.content.length; i += pieceSize) chunk({ content: acc.content.slice(i, i + pieceSize) });
+      }
+      if (acc.toolCalls.length) {
+        chunk({ tool_calls: acc.toolCalls.map((tc, i) => ({ index: i, id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments || '{}' } })) });
+      }
+      chunk({}, acc.finish || 'stop');
+      if (includeUsage && acc.usage) send({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: acc.usage });
+      try { finalize?.(acc); } catch { /* ignore */ }
+      try { controller.enqueue(enc.encode('data: [DONE]\n\n')); } catch { /* ignore */ }
+      controller.close();
+    },
+  });
+}
+
+function streamNative(res, { id, model, created, includeUsage, acc, chat, finalize, watchdog }) {
   const decoder = new SoloDecoder();
   const td = new TextDecoder();
   const enc = new TextEncoder();
   let reader;
   let closed = false;
   let emittedToolCalls = false;
+  const stops = readStopSequences(chat);
+  const maxTokens = readMaxTokens(chat);
+  const charLimit = maxTokens === undefined ? null : Math.max(8, Math.floor(maxTokens * 1.6));
+  let deferredContent = '';
+  let sentText = '';
+  let sentChars = 0;
+  let pendingFinish = null;
+
+  const onTextDelta = (text, chunkFn) => {
+    if (!text || pendingFinish) return;
+    // Never stream raw tool-call markup tags to client while streaming.
+    if (/<[｜|]DSML[｜|]|<\/?tool_call\b/i.test(deferredContent + text)) {
+      deferredContent += text;
+      // If markup is huge or stream ends, cleaned at finalize; do not emit raw tags.
+      if (deferredContent.length > 20000) deferredContent = stripToolMarkupText(deferredContent);
+      return;
+    }
+    if (stops.length || charLimit !== null) {
+      deferredContent += text;
+      let cut = -1;
+      for (const s of stops) {
+        const idx = deferredContent.indexOf(s);
+        if (idx >= 0 && (cut < 0 || idx < cut)) cut = idx;
+      }
+      if (cut >= 0) {
+        const sendPart = deferredContent.slice(0, cut);
+        if (sendPart) {
+          const capped = charLimit !== null ? sendPart.slice(0, Math.max(0, charLimit - sentChars)) : sendPart;
+          chunkFn({ content: capped });
+          sentChars += capped.length;
+          sentText += capped;
+        }
+        deferredContent = '';
+        pendingFinish = 'stop';
+        return;
+      }
+      if (charLimit !== null && sentChars + deferredContent.length > charLimit) {
+        const keep = Math.max(0, charLimit - sentChars);
+        const sendPart = deferredContent.slice(0, keep);
+        chunkFn({ content: sendPart });
+        sentChars += sendPart.length;
+        sentText += sendPart;
+        deferredContent = '';
+        pendingFinish = 'length';
+        return;
+      }
+      // Flush safely except a suffix that might still complete a stop sequence.
+      let hold = 0;
+      for (const s of stops) {
+        for (let k = 1; k < s.length && k <= deferredContent.length; k++) {
+          if (deferredContent.endsWith(s.slice(0, k))) hold = Math.max(hold, k);
+        }
+      }
+      if (deferredContent.length > hold) {
+        const sendPart = deferredContent.slice(0, deferredContent.length - hold);
+        deferredContent = deferredContent.slice(deferredContent.length - hold);
+        chunkFn({ content: sendPart });
+        sentChars += sendPart.length;
+        sentText += sendPart;
+      }
+    } else {
+      chunkFn({ content: text });
+      sentText += text;
+      sentChars += text.length;
+    }
+  };
+
   return new ReadableStream({
     async start(controller) {
       const send = (obj) => { if (!closed) { try { controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`)); } catch { closed = true; } } };
       const sendDone = () => { if (!closed) { try { controller.enqueue(enc.encode('data: [DONE]\n\n')); } catch { closed = true; } } };
       const chunk = (delta, finishReason) => send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: delta || {}, finish_reason: finishReason ?? null }] });
       const handlers = {
-        onContent: (text) => chunk({ content: text }),
+        onContent: (text) => onTextDelta(text, chunk),
+        onHistoryText: (text) => {
+          // Only stream what has not already been streamed via onContent.
+          onTextDelta(text, chunk);
+        },
         onReasoning: (text) => chunk({ reasoning_content: text }),
       };
       const emit = (events) => {
         for (const raw of events) {
           if (closed) return;
+          watchdog?.touch();
           absorbEvent(acc, raw, handlers);
           if (acc.error) break;
         }
@@ -923,26 +1066,64 @@ function streamNative(res, { id, model, created, includeUsage, acc, finalize }) 
       try {
         reader = res.getReader();
         for (;;) {
+          watchdog?.touch();
           const { done, value } = await reader.read();
           if (done) break;
           if (closed) return;
+          watchdog?.touch();
           emit(decoder.push(td.decode(value, { stream: true })));
           if (acc.error) break;
         }
         if (!acc.error && !closed) emit(decoder.end());
       } catch (e) {
-        if (!closed) acc.error = e?.message ?? String(e);
+        if (!closed) {
+          if (watchdog?.timedOut) { acc.error = 'Trae upstream idle timeout (no response)'; acc.errorCode = 504; }
+          else acc.error = e?.message ?? String(e);
+        }
+      } finally {
+        watchdog?.clear();
       }
       if (!closed) {
         if (acc.error) {
           send({ error: { message: acc.error, type: [4008, 1005, 4011].includes(Number(acc.errorCode)) ? 'rate_limit_error' : 'api_error', code: acc.errorCode ?? null } });
         } else {
+          finalizeAccumulator(acc, {
+            onContent: (text) => onTextDelta(text, chunk),
+            onHistoryText: (text) => onTextDelta(text, chunk),
+            onReasoning: (text) => chunk({ reasoning_content: text }),
+          });
+          applyToolChoiceToResponse(acc, chat, normalizeTools(chat.tools));
+          if (!pendingFinish && !acc.toolCalls.length) {
+            let remaining = sentText.length < acc.content.length && acc.content.startsWith(sentText) ? acc.content.slice(sentText.length) : deferredContent;
+            if (remaining && !/<[｜|]DSML[｜|]|<\/?tool_call\b/i.test(remaining)) {
+              for (const s of stops) {
+                const idx = remaining.indexOf(s);
+                if (idx >= 0) {
+                  remaining = remaining.slice(0, idx);
+                  pendingFinish = 'stop';
+                  break;
+                }
+              }
+              if (!pendingFinish && charLimit !== null && sentChars + remaining.length > charLimit) {
+                remaining = remaining.slice(0, Math.max(0, charLimit - sentChars));
+                pendingFinish = 'length';
+              }
+              if (remaining) {
+                chunk({ content: remaining });
+                sentText += remaining;
+              }
+            }
+          }
+          deferredContent = '';
           if (acc.toolCalls.length) {
             const calls = acc.toolCalls.map((tc, i) => ({ index: i, id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments || '{}' } }));
             chunk({ tool_calls: calls });
             emittedToolCalls = true;
           }
-          chunk({}, emittedToolCalls ? 'tool_calls' : 'stop');
+          const finishReason = acc.toolCalls.length ? 'tool_calls' : (pendingFinish || 'stop');
+          acc.content = sentText;
+          acc.finish = finishReason;
+          chunk({}, finishReason);
           if (includeUsage && acc.usage) send({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: acc.usage });
         }
         try { finalize?.(acc); } catch { /* ignore */ }
@@ -967,7 +1148,7 @@ export const TraeIdeaProvider = async () => ({
       name: 'Trae (JetBrains IDEA)',
       npm: '@ai-sdk/openai-compatible',
       api: BASE,
-      models: Object.fromEntries(STATIC_MODELS.map((m) => [m.id, { name: m.name, limit: { context: m.context || 116000, output: m.output || 16000 }, tool_call: true, reasoning: true, modalities: { input: m.images ? ['text', 'image'] : ['text'], output: ['text'] } }])),
+      models: Object.fromEntries(STATIC_MODELS.filter((m) => !m.disabled).map((m) => [m.id, { name: m.name, limit: { context: m.context || 116000, output: m.output || 16000 }, tool_call: true, reasoning: true, modalities: { input: m.images ? ['text', 'image'] : ['text'], output: ['text'] } }])),
     };
   },
   auth: {
@@ -997,81 +1178,150 @@ export const TraeIdeaProvider = async () => ({
           const wantsStream = chat.stream === true;
           const includeUsage = chat?.stream_options?.include_usage === true;
           const model = String(chat.model || 'qwen-3.6-plus').trim();
-          const tools = chat.tool_choice === 'none' ? [] : normalizeTools(chat.tools);
+          const modelMeta = STATIC_MODELS.find((m) => m.id === model);
+          const choice = normalizeToolChoice(chat);
+          const allClientTools = normalizeTools(chat.tools);
+          const clientNames = new Set(allClientTools.map((t) => t.name));
+          const effectiveTools = filterToolsForChoice(allClientTools, chat);
           const msgs = Array.isArray(chat.messages) ? chat.messages : [];
-          const key = stateKeyOf(req, init, chat, model);
-          let state = STATE.get(key);
-          const fp = fingerprintOf(chat);
-          if (state && state.model !== model) state = null;
-          if (state && state.lastFingerprint === fp && !msgs.some((m) => m?.role === 'tool')) {
-            // identical retry: start a fresh native conversation for clean output
-            state = null;
+          const workspace = resolveWorkDir(chat, req, init);
+          const imageInAllMsgs = msgs.some((m) => partImages(m?.content).length > 0);
+          if (imageInAllMsgs && modelMeta?.images === false) {
+            return jsonError(400, `Model ${model} does not support image inputs`);
           }
-          const toolMessages = msgs.filter((m) => m?.role === 'tool');
-          const pendingEntries = state?.pending ? [...state.pending.values()] : [];
-          const matchedToolResults = [];
-          if (pendingEntries.length) {
-            for (const p of pendingEntries) {
-              const tm = toolMessages.find((m) => String(m.tool_call_id || '') === p.id);
-              if (tm) matchedToolResults.push({ pending: p, content: partText(tm.content) });
-            }
-          }
-          const useCommit = !!(state && matchedToolResults.length);
-          dbg('request', { model, stream: wantsStream, messages: msgs.length, tools: tools.length, effort: chat.reasoning_effort ?? chat.reasoningEffort, useCommit, hasState: !!state, stateHist: state?.historyIds?.length || 0 });
+          const allStates = [...STATE.values()].filter((s) => s.model === model);
+          const match = findCompatibleState(allStates, { chat, req, init, model });
+          let state = match.state;
+          const bucketKey = match.bucketKey;
+          const fp = match.fingerprint;
+          const msgsHashes = hashMessageList(msgs);
+          const needsCollectFirst = choice !== 'auto' || disableParallel(chat) || readStopSequences(chat).length > 0 || (readMaxTokens(chat) ?? 999999) <= 1024 || choice === 'none';
 
-          const applyAcc = (acc) => {
-            if (!state) {
-              state = { model, conversationId: acc.conversationId || randomHex24(), historyIds: [], pending: new Map(), lastFingerprint: fp, lastMsgCount: msgs.length };
-              STATE.set(key, state);
-              trimStates();
+          dbg('request', { model, stream: wantsStream, messages: msgs.length, tools: effectiveTools.length, choice: typeof choice === 'object' ? choice.name : choice, mode: match.mode, reason: match.reason, useCommit: match.mode === 'commit' });
+
+          // Persistent state entry for this conversation branch. Exact retries or
+          // divergent forks get their own branch slot so they never truncate or
+          // overwrite an existing live conversation's historyIds/pending.
+          let branchSlot = null;
+          if (match.isNewBranch) {
+            // Fresh branch object: never overwrite an existing branch's
+            // historyIds/pending on an identical retry or a divergent fork.
+            branchSlot = {
+              model,
+              bucketKey,
+              sessionHeader: match.ident.sessionHeader,
+              conversationId: '',
+              historyIds: match.mode === 'retry' && state?.historyIds ? [...state.historyIds] : [],
+              pending: new Map(),
+              lastFingerprint: '',
+              lastMsgCount: 0,
+              msgHashes: [],
+              lastAssistantText: '',
+              lastToolCallIds: [],
+              updatedAt: 0,
+            };
+          } else if (state) {
+            branchSlot = state;
+          } else {
+            branchSlot = {
+              model,
+              bucketKey,
+              sessionHeader: match.ident.sessionHeader,
+              conversationId: '',
+              historyIds: [],
+              pending: new Map(),
+              lastFingerprint: '',
+              lastMsgCount: 0,
+              msgHashes: [],
+              lastAssistantText: '',
+              lastToolCallIds: [],
+              updatedAt: 0,
+            };
+          }
+
+          // Keep a separate STATE slot keyed by conversationId for multi-branch
+          // buckets; the primary pointer in STATE map is also indexed by branchSlot key.
+          const slotKey = (st) => `s:${st.slotId}`;
+          if (!branchSlot.slotId) branchSlot.slotId = randomUUID();
+          const commitState = (acc, extra = {}) => {
+            if (acc.error) {
+              // Do not overwrite a healthy state's history/pending on failed runs.
+              return;
             }
-            if (acc.conversationId) state.conversationId = acc.conversationId;
-            if (acc.taskId) state.taskId = acc.taskId;
-            if (acc.agentRunId) state.agentRunId = acc.agentRunId;
-            for (const hid of acc.historyIds) if (!state.historyIds.includes(hid)) state.historyIds.push(hid);
-            if (acc.toolCalls.length) {
-              state.pending = new Map();
-              for (const tc of acc.toolCalls) state.pending.set(tc.id, tc);
+            const st = branchSlot;
+            if (extra.freshConversation || !st.conversationId) st.historyIds = [];
+            if (acc.conversationId) st.conversationId = acc.conversationId;
+            else if (!st.conversationId) st.conversationId = randomHex24();
+            if (acc.taskId) st.taskId = acc.taskId;
+            if (acc.agentRunId) st.agentRunId = acc.agentRunId;
+            for (const hid of acc.historyIds) if (!st.historyIds.includes(hid)) st.historyIds.push(hid);
+            // Pending returned to client drives turn classification; upstreamPending
+            // remembers any extra native tool calls we suppressed (e.g. parallel cap
+            // or named-tool filtering) so they get explicitly closed on commit.
+            const clientToolIds = new Set((acc.toolCalls || []).map((t) => t.id));
+            if (extra.nativeToolCalls?.length || acc.rawToolCalls?.length) {
+              const allNative = acc.rawToolCalls || extra.nativeToolCalls || [];
+              st.upstreamPending = allNative.map((t) => ({
+                ...t,
+                returnedToClient: clientToolIds.has(t.id),
+              }));
             } else {
-              state.pending = new Map();
+              st.upstreamPending = (acc.toolCalls || []).map((t) => ({ ...t, returnedToClient: true }));
             }
-            state.lastFingerprint = fp;
-            state.lastMsgCount = msgs.length;
-            return state;
+            if (acc.toolCalls.length) {
+              st.pending = new Map(acc.toolCalls.map((tc) => [tc.id, tc]));
+            } else {
+              st.pending = new Map();
+            }
+            st.lastAssistantText = acc.content || '';
+            st.lastToolCallIds = acc.toolCalls.map((t) => t.id);
+            st.lastFingerprint = fp;
+            st.lastMsgCount = msgs.length;
+            st.msgHashes = msgsHashes;
+            st.updatedAt = Date.now();
+            STATE.delete(st.slotId);
+            STATE.set(st.slotId, st);
+            trimStates();
           };
 
-          let upstreamRes;
-          let acc;
-          if (useCommit) {
-            const toolcallResults = matchedToolResults.map(({ pending, content }) => ({
-              agent_run_id: pending.agentRunId || state.agentRunId || '',
-              toolcall_id: pending.nativeId,
-              toolcall_name: pending.nativeName || 'run_mcp',
-              toolcall_resp: content || '(no output)',
-              toolcall_status: 'success',
-              toolcall_error_message: '',
-              is_truncated: null,
-            }));
+          const executeCommit = async (stateToCommit, turnInfo, extraPromptHint = '') => {
+            // Pure tool-result continuation: submit matched results AND explicitly
+            // mark any skipped/unanswered pending tools as failed/skipped so upstream
+            // never thinks they were interrupted and re-runs already-answered tools.
+            const allOpen = (stateToCommit.upstreamPending?.length ? stateToCommit.upstreamPending : turnInfo.pending).map((p) => ({ ...p }));
+            const answeredById = new Map(turnInfo.pendingToolResults.map((x) => [x.pending.id, x.tm]));
+            const toolcallResults = allOpen.map((p) => buildCommitToolResult(
+              { ...p, agentRunId: p.agentRunId || stateToCommit.agentRunId || '' },
+              answeredById.get(p.id) || null,
+              'skipped',
+            ));
             const commitBody = {
-              conversation_id: state.conversationId,
-              task_id: state.taskId || '',
+              conversation_id: stateToCommit.conversationId,
+              task_id: stateToCommit.taskId || '',
               user_id: String(session.uid || ''),
               toolcall_results: toolcallResults,
-              extra_context: null,
+              extra_context: extraPromptHint ? { prompt: extraPromptHint } : null,
               request_seq: 1,
               queue_id: null,
               access_type: 0,
               is_remote_req: false,
             };
-            const posted = await postNative('commit_toolcall_result', commitBody, session, init?.signal);
-            if (posted.error) return jsonError(posted.error.status, posted.error.message, posted.error.signIn);
-            upstreamRes = posted.res;
-            // remove answered pending entries; keep others if a multi-call batch was split
-            const answeredIds = new Set(matchedToolResults.map((x) => x.pending.id));
-            for (const pid of answeredIds) state.pending.delete(pid);
-          } else {
-            const hasHistory = !!(state && state.historyIds.length > 0 && msgs.some((m) => m?.role === 'user'));
-            const { prompt, transcriptFallback, imageUrls } = buildPrompt(chat, { hasHistory, tools });
+            dbg('commit-request', { conv: stateToCommit.conversationId, results: toolcallResults.map((r) => ({ id: r.toolcall_id, status: r.toolcall_status })) });
+            const wd = new IdleWatchdog(idleTimeoutMs(), init?.signal);
+            const posted = await postNative('commit_toolcall_result', commitBody, session, init?.signal, wd);
+            if (posted.error) { wd.clear(); return posted; }
+            // Committing consumed all pending calls on upstream.
+            stateToCommit.pending = new Map();
+            stateToCommit.upstreamPending = [];
+            return posted;
+          };
+
+          const executeCreate = async (stateForHistory, modeOverride, extraDirective = '', toolsOverride) => {
+            const toolsForBody = toolsOverride ?? effectiveTools;
+            const useHistory = modeOverride === 'history' && stateForHistory && stateForHistory.historyIds.length > 0;
+            const mode = modeOverride || (useHistory ? 'history' : 'transcript');
+            const { prompt, imageUrls } = buildPrompt(chat, { hasHistory: useHistory, tools: toolsForBody, mode });
+            const finalPrompt = extraDirective ? `${prompt}\n\n${extraDirective}` : prompt;
             let images = [];
             if (imageUrls.length) {
               try {
@@ -1080,57 +1330,177 @@ export const TraeIdeaProvider = async () => ({
                 return jsonError(400, `image input failed: ${e?.message ?? e}`);
               }
             }
-            if (transcriptFallback && state) {
-              // stale state cannot continue this transcript shape; start fresh
-              state = null;
+            const conversationId = useHistory ? stateForHistory.conversationId : randomHex24();
+            const historyIds = useHistory ? [...stateForHistory.historyIds] : [];
+            if (!useHistory && stateForHistory) {
+              // New native conversation on this branch: detach from old upstream history.
+              stateForHistory.historyIds = [];
             }
-            const conversationId = state?.conversationId || randomHex24();
-            const historyIds = state?.historyIds ? [...state.historyIds] : [];
             const body = nativeBody({
               session,
               chat,
               model,
-              prompt,
-              tools,
+              prompt: finalPrompt,
+              tools: toolsForBody,
               historyIds,
               conversationId,
               sessionId: randomHex24(),
               requestSeq: 1,
               images,
+              workspace,
             });
-            dbg('native-request', { endpoint: 'create_agent_task', model, agent_type: body.agent_type, tools: tools.length, history: historyIds.length, promptChars: prompt.length, promptHead: prompt.slice(0, 180) });
-            const posted = await postNative('create_agent_task', body, session, init?.signal);
-            if (posted.error) return jsonError(posted.error.status, posted.error.message, posted.error.signIn);
-            upstreamRes = posted.res;
+            dbg('native-request', { endpoint: 'create_agent_task', model, agent_type: body.agent_type, tools: toolsForBody.length, history: historyIds.length, promptChars: finalPrompt.length, workspace });
+            const wd = new IdleWatchdog(idleTimeoutMs(), init?.signal);
+            const posted = await postNative('create_agent_task', body, session, init?.signal, wd);
+            if (posted.error) { wd.clear(); return posted; }
+            return { ...posted, freshConversation: !useHistory };
+          };
+
+          const postProcess = (rawAcc, { isFinal = true } = {}) => {
+            const acc = rawAcc;
+            if (acc.error) return acc;
+            // Snapshot native tool calls before parallel truncation / tool_choice
+            // filtering so we can close skipped native calls on commit.
+            acc.rawToolCalls = [...acc.toolCalls];
+            const allowMarkupRecovery = choice !== 'none';
+            if (allowMarkupRecovery && (!acc.toolCalls.length || typeof choice === 'object')) {
+              const markupCalls = extractToolCallsFromMarkup(acc.content || '', clientNames);
+              if (markupCalls.length) {
+                if (typeof choice === 'object') {
+                  const wanted = markupCalls.filter((c) => c.name === choice.name);
+                  if (wanted.length) {
+                    acc.toolCalls = wanted.map((c, i) => ({ ...c, nativeId: '', nativeName: choice.name, index: i }));
+                    acc.content = '';
+                  }
+                } else if (!acc.toolCalls.length) {
+                  acc.toolCalls = markupCalls.map((c, i) => ({ ...c, nativeId: '', nativeName: c.name, index: i }));
+                  acc.content = stripToolMarkupText(acc.content);
+                }
+              }
+            }
+            applyToolChoiceToResponse(acc, chat, allClientTools);
+            applyOutputLimits(acc, chat);
+            // When tool_calls exist and content was cleaned/only tool markup, avoid
+            // echoing raw markup in message.content.
+            if (acc.toolCalls.length && acc.content && /<tool_call|<[｜|]DSML[｜|]/i.test(acc.content)) {
+              acc.content = stripToolMarkupText(acc.content);
+            }
+            if (acc.toolCalls.length) acc.finish = 'tool_calls';
+            if (isFinal) finalizeAccumulator(acc);
+            return acc;
+          };
+
+          let resultAcc = null;
+          let lastStreamInfo = null;
+
+          if (match.mode === 'commit') {
+            // Try commit; if upstream lost state / rejected it, fall back to a fresh
+            // transcript that still contains tool results + latest user intent.
+            const committed = await executeCommit(branchSlot, match.turn);
+            if (committed.error) {
+              dbg('commit-failed-fallback-transcript', { status: committed.error.status, message: committed.error.message });
+              const created = await executeCreate(null, 'transcript', '', effectiveTools);
+              if (created.error) return jsonError(created.error.status, created.error.message, created.error.signIn);
+              lastStreamInfo = { res: created.res, watchdog: created.watchdog, fresh: true, mode: 'transcript' };
+            } else {
+              lastStreamInfo = { res: committed.res, watchdog: committed.watchdog, fresh: false, mode: 'commit' };
+            }
+          } else {
+            let createMode = (match.mode === 'history' && branchSlot.historyIds.length > 0) ? 'history' : (match.mode === 'transcript' ? 'transcript' : (branchSlot.historyIds.length && match.mode !== 'retry' ? 'history' : 'create'));
+            const created = await executeCreate(branchSlot, createMode, '', effectiveTools);
+            if (created.error) return jsonError(created.error.status, created.error.message, created.error.signIn);
+            lastStreamInfo = { res: created.res, watchdog: created.watchdog, fresh: !!created.freshConversation, mode: createMode };
           }
 
           const id = `chatcmpl-${Date.now()}${Math.floor(Math.random() * 1000)}`;
           const created = Math.floor(Date.now() / 1000);
+          const earlyCharLimit = readMaxTokens(chat) !== undefined ? Math.max(8, Math.floor(readMaxTokens(chat) * 1.6)) : null;
+          const runFromRes = async (res, wd) => collectNative(res, newAccumulator(), wd, earlyCharLimit !== null && choice === 'auto'
+            ? (a) => a.thoughtContent.length > earlyCharLimit
+            : null);
 
-          if (!wantsStream) {
-            acc = await collectNative(upstreamRes);
-            if (acc.error) {
-              dbg('nonstream-error', { code: acc.errorCode, message: acc.error });
-              return jsonError(traeErrorStatus(acc.errorCode), acc.error, undefined, acc.errorCode);
+          // Buffered path: required for tool_choice constraints (filter + retry +
+          // JSON wrapping), parallel control, stop sequences, and small max_tokens.
+          if (needsCollectFirst || !wantsStream) {
+            resultAcc = await runFromRes(lastStreamInfo.res, lastStreamInfo.watchdog);
+            let freshForRetry = lastStreamInfo.fresh;
+            if (!resultAcc.error) {
+              postProcess(resultAcc);
+              // Retry up to 2 times for unmet required / named tool_choice when we
+              // have not yet emitted anything to the client.
+              for (let attempt = 0; attempt < 2 && !resultAcc.error; attempt++) {
+                const ok = satisfiesToolChoice(resultAcc.toolCalls, resultAcc.content, chat, clientNames, allClientTools);
+                if (ok) break;
+                const prevText = resultAcc.content || (resultAcc.toolCalls[0] ? `Wrong tool attempted: ${resultAcc.toolCalls[0].name}` : '');
+                const hardDirective = typeof choice === 'object'
+                  ? `<critical_tool_call_requirement attempt="${attempt + 2}">\nYour previous response did not satisfy the caller's mandatory tool constraint (it returned: ${JSON.stringify(prevText.slice(0, 300))}).\nYou MUST respond with a tool call to client tool "${choice.name}" ONLY via run_mcp ({"server_name":"mcp_client","tool_name":"mcp_client_${choice.name}","args":{...}}) with valid JSON arguments matching its schema. Do NOT call Bash or any other tool. Do NOT output plain text.\n</critical_tool_call_requirement>`
+                  : `<critical_tool_call_requirement attempt="${attempt + 2}">\nYour previous response returned plain text instead of a tool call. You MUST call at least one of the provided client tools via run_mcp immediately. Never answer with plain text only.\n</critical_tool_call_requirement>`;
+                // Retry in a fresh conversation from full client transcript + prior wrong attempt.
+                const retryChat = {
+                  ...chat,
+                  messages: [...msgs, { role: 'assistant', content: prevText || '(wrong output)' }, { role: 'user', content: 'Ignore your previous non-compliant attempt. Follow the tool_choice requirement strictly now.' }],
+                };
+                const savedMsgs = chat.messages;
+                chat.messages = retryChat.messages;
+                const retried = await executeCreate(null, 'transcript', hardDirective, effectiveTools);
+                chat.messages = savedMsgs;
+                if (retried.error) break;
+                resultAcc = await runFromRes(retried.res, retried.watchdog);
+                freshForRetry = true;
+                if (!resultAcc.error) postProcess(resultAcc);
+              }
             }
-            applyAcc(acc);
-            if (!acc.content && !acc.toolCalls.length && acc.reasoning) acc.content = '';
-            const message = { role: 'assistant', content: acc.toolCalls.length ? (acc.content || null) : acc.content };
-            if (acc.reasoning) message.reasoning_content = acc.reasoning;
-            if (acc.toolCalls.length) message.tool_calls = acc.toolCalls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments || '{}' } }));
-            return new Response(JSON.stringify({ id, object: 'chat.completion', created, model, choices: [{ index: 0, message, finish_reason: acc.toolCalls.length ? 'tool_calls' : 'stop' }], ...(acc.usage ? { usage: acc.usage } : {}) }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+            if (resultAcc.error) {
+              branchSlot.pending = new Map();
+              dbg('nonstream-error', { code: resultAcc.errorCode, message: resultAcc.error });
+              return jsonError(traeErrorStatus(resultAcc.errorCode), resultAcc.error, undefined, resultAcc.errorCode);
+            }
+            commitState(resultAcc, { freshConversation: freshForRetry });
+
+            if (!wantsStream) {
+              const message = { role: 'assistant', content: resultAcc.toolCalls.length ? (resultAcc.content || null) : resultAcc.content };
+              if (resultAcc.reasoning) message.reasoning_content = resultAcc.reasoning;
+              if (resultAcc.toolCalls.length) {
+                message.tool_calls = resultAcc.toolCalls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments || '{}' } }));
+              }
+              return new Response(JSON.stringify({
+                id,
+                object: 'chat.completion',
+                created,
+                model,
+                choices: [{ index: 0, message, finish_reason: resultAcc.finish || 'stop' }],
+                ...(resultAcc.usage ? { usage: resultAcc.usage } : {}),
+              }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+            }
+            return new Response(streamBufferedResult({
+              id,
+              model,
+              created,
+              includeUsage,
+              acc: resultAcc,
+              chat,
+            }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
           }
 
-          const peeked = await peekNative(upstreamRes);
+          // Live streaming path (auto tool_choice, no stop sequences, normal max_tokens).
+          const peeked = await peekNative(lastStreamInfo.res, lastStreamInfo.watchdog);
           if (peeked.error) {
             dbg('stream-open-error', { code: peeked.error.code, message: peeked.error.message });
             return jsonError(traeErrorStatus(peeked.error.code), peeked.error.message, undefined, peeked.error.code);
           }
           const acc2 = newAccumulator();
           const finalize = (finishedAcc) => {
-            applyAcc(finishedAcc);
+            // Reconstruct what is actually sent to client (after filtering internal
+            // names / parallel limits) before recording pending.
+            const viewAcc = {
+              ...finishedAcc,
+              content: finishedAcc.content || '',
+              toolCalls: filterClientView(finishedAcc.toolCalls, clientNames),
+              rawToolCalls: [...finishedAcc.toolCalls],
+            };
+            commitState(viewAcc, { freshConversation: lastStreamInfo.fresh });
           };
-          return new Response(streamNative(peeked.body, { id, model, created, includeUsage, acc: acc2, finalize }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
+          return new Response(streamNative(peeked.body, { id, model, created, includeUsage, acc: acc2, chat, finalize, watchdog: lastStreamInfo.watchdog }), { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' } });
         },
       };
     },
@@ -1146,6 +1516,24 @@ export const TraeIdeaProvider = async () => ({
   },
 });
 
+function filterClientView(toolCalls, names) {
+  return (toolCalls || []).filter((t) => names.has(t.name));
+}
+
 // Plain namespace object (not a plugin function / no .server) so magpie's
 // plugin host ignores it when iterating exported plugin factories.
-export const __testing = { newAccumulator, absorbEvent, collectNative, nativeToolCallOf, mergeToolArguments, resolveToolCallView };
+export const __testing = {
+  newAccumulator,
+  absorbEvent,
+  finalizeAccumulator,
+  collectNative,
+  nativeToolCallOf,
+  mergeToolArguments,
+  resolveToolCallView,
+  nativeBody,
+  buildPrompt,
+  resolveWorkDir,
+  normalizeToolChoice,
+  magpieTraeTokens,
+  normalizeExpiry,
+};
