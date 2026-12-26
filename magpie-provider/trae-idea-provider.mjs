@@ -41,6 +41,7 @@ import {
   stripToolMarkupText,
 } from './lib/content-filter.mjs';
 import { partText, partImages } from './lib/message-utils.mjs';
+import { toolsSignature, isToolRoutingError, buildToolRoutingFallbackText, toUpstreamToolName, fromUpstreamToolName } from './lib/tool-routing.mjs';
 import {
   getHeaderValue,
   resolveWorkDir,
@@ -404,14 +405,11 @@ function trimStates() {
 
 function toolsPrompt(tools) {
   if (!tools || !tools.length) return '';
-  const lines = tools.map((t) => `- ${t.name}: ${t.description || '(no description)'}\n  parameters: ${t.parameters}`);
   return [
-    'The client tools below are available through the native `run_mcp` tool.',
-    'To call one, invoke `run_mcp` with JSON arguments: {"server_name":"mcp_client","tool_name":"mcp_client_<name>","args":{...}}.',
-    'Only use tools from this list; use the exact "<name>" from the list as tool_name after the mcp_client_ prefix.',
-    'Do NOT call native built-in tools like Shell, RunCommand, LS, etc. directly; always route client tool calls through `run_mcp`.',
-    'Tools:',
-    ...lines,
+    'You have access to the client tools provided in your function/tool list.',
+    'Call them directly via native function/tool calls using their exact names (for example Bash or mcp__codegraph__codegraph_explore).',
+    'Use only tool names that exist in your current function/tool list; do not prefix names with mcp_client_ and do not use run_mcp as a wrapper.',
+    'Never output raw tool markup such as <tool_call> or DSML tags as plain text.',
   ].join('\n');
 }
 
@@ -507,10 +505,10 @@ function nativeBody({ session, chat, model, prompt, tools, historyIds, conversat
     },
     history_id_list: historyIds || [],
     missing_history: null,
-    available_tool_list: withTools ? tools.map((t) => `mcp_client_${t.name}`) : [],
-    mcp_tool_name: withTools ? { client: tools.map((t) => t.name) } : undefined,
+    available_tool_list: withTools ? tools.map((t) => toUpstreamToolName(t.name)) : [],
+    mcp_tool_name: withTools ? { client: tools.map((t) => toUpstreamToolName(t.name)) } : undefined,
     mcp_tool_list: withTools
-      ? [{ server_name: 'client', defer_loading_server_name: 'mcp_client', description: '', tools: tools.map((t) => ({ name: t.name, full_label: `mcp_client_${t.name}`, description: t.description || '', input_schema: t.parameters })) }]
+      ? [{ server_name: 'client', defer_loading_server_name: 'mcp_client', description: '', tools: tools.map((t) => { const un = toUpstreamToolName(t.name); return { name: un, full_label: un, description: t.description || '', input_schema: t.parameters }; }) }]
       : undefined,
     render_context: { variables: JSON.stringify(vars), references: {} },
     request_seq: requestSeq || 1,
@@ -1195,7 +1193,11 @@ export const TraeIdeaProvider = async () => ({
           const bucketKey = match.bucketKey;
           const fp = match.fingerprint;
           const msgsHashes = hashMessageList(msgs);
-          const needsCollectFirst = choice !== 'auto' || disableParallel(chat) || readStopSequences(chat).length > 0 || (readMaxTokens(chat) ?? 999999) <= 1024 || choice === 'none';
+          // Tool requests are collected internally before emitting SSE so dynamic
+          // tool-list changes and upstream routing errors can be retried safely
+          // without ever sending a fatal non-200 error to Claude Code.
+          const currentToolsSig = toolsSignature(effectiveTools);
+          const needsCollectFirst = effectiveTools.length > 0 || choice !== 'auto' || disableParallel(chat) || readStopSequences(chat).length > 0 || (readMaxTokens(chat) ?? 999999) <= 1024 || choice === 'none';
 
           dbg('request', { model, stream: wantsStream, messages: msgs.length, tools: effectiveTools.length, choice: typeof choice === 'object' ? choice.name : choice, mode: match.mode, reason: match.reason, useCommit: match.mode === 'commit' });
 
@@ -1218,6 +1220,7 @@ export const TraeIdeaProvider = async () => ({
               msgHashes: [],
               lastAssistantText: '',
               lastToolCallIds: [],
+              toolsSig: '',
               updatedAt: 0,
             };
           } else if (state) {
@@ -1235,6 +1238,7 @@ export const TraeIdeaProvider = async () => ({
               msgHashes: [],
               lastAssistantText: '',
               lastToolCallIds: [],
+              toolsSig: '',
               updatedAt: 0,
             };
           }
@@ -1275,6 +1279,10 @@ export const TraeIdeaProvider = async () => ({
             }
             st.lastAssistantText = acc.content || '';
             st.lastToolCallIds = acc.toolCalls.map((t) => t.id);
+            if (Array.isArray(extra.usedTools)) {
+              st.toolsSig = toolsSignature(extra.usedTools);
+              st.toolsList = extra.usedTools.map((t) => t.name);
+            }
             st.lastFingerprint = fp;
             st.lastMsgCount = msgs.length;
             st.msgHashes = msgsHashes;
@@ -1361,7 +1369,15 @@ export const TraeIdeaProvider = async () => ({
             if (acc.error) return acc;
             // Snapshot native tool calls before parallel truncation / tool_choice
             // filtering so we can close skipped native calls on commit.
-            acc.rawToolCalls = [...acc.toolCalls];
+            // Translate upstream-facing tool names (e.g. reserved alias ct_ToolSearch)
+            // back to exact client tool names before filtering by clientNames.
+            // Keep nativeName/nativeId as the upstream names for commit_toolcall_result.
+            for (const tc of acc.toolCalls) {
+              const mapped = fromUpstreamToolName(tc.name, clientNames);
+              const canonical = clientNames.has(mapped) ? mapped : matchClientToolName(mapped, allClientTools);
+              if (canonical) tc.name = canonical;
+            }
+            acc.rawToolCalls = acc.toolCalls.map((tc) => ({ ...tc }));
             const allowMarkupRecovery = choice !== 'none';
             if (allowMarkupRecovery && (!acc.toolCalls.length || typeof choice === 'object')) {
               const markupCalls = extractToolCallsFromMarkup(acc.content || '', clientNames);
@@ -1392,8 +1408,13 @@ export const TraeIdeaProvider = async () => ({
 
           let resultAcc = null;
           let lastStreamInfo = null;
+          let usedToolsForState = effectiveTools;
+          const toolSetChanged = !!branchSlot.toolsSig && branchSlot.toolsSig !== currentToolsSig;
+          const dynamicToolsDirective = toolSetChanged
+            ? `<dynamic_tools_update>\nThe client tool list has been updated and now includes newly loaded tools registered directly in your current function/tool list (under their exact names, e.g. mcp__...). Continue the user's task NOW by emitting native function/tool calls to the needed tools (do NOT merely describe in text that tools are loaded or about to be called). Do not re-run tool calls whose results are already present above.\n</dynamic_tools_update>`
+            : '';
 
-          if (match.mode === 'commit') {
+          if (match.mode === 'commit' && branchSlot.toolsSig === currentToolsSig) {
             // Try commit; if upstream lost state / rejected it, fall back to a fresh
             // transcript that still contains tool results + latest user intent.
             const committed = await executeCommit(branchSlot, match.turn);
@@ -1402,14 +1423,27 @@ export const TraeIdeaProvider = async () => ({
               const created = await executeCreate(null, 'transcript', '', effectiveTools);
               if (created.error) return jsonError(created.error.status, created.error.message, created.error.signIn);
               lastStreamInfo = { res: created.res, watchdog: created.watchdog, fresh: true, mode: 'transcript' };
+              usedToolsForState = effectiveTools;
             } else {
               lastStreamInfo = { res: committed.res, watchdog: committed.watchdog, fresh: false, mode: 'commit' };
+              usedToolsForState = effectiveTools;
             }
           } else {
-            let createMode = (match.mode === 'history' && branchSlot.historyIds.length > 0) ? 'history' : (match.mode === 'transcript' ? 'transcript' : (branchSlot.historyIds.length && match.mode !== 'retry' ? 'history' : 'create'));
-            const created = await executeCreate(branchSlot, createMode, '', effectiveTools);
+            // Tool-set changes (ToolSearch loaded new tools, tools added/removed,
+            // or tool_choice narrowed the list) must start a fresh create_agent_task
+            // because upstream commit_toolcall_result cannot update registered tools.
+            if (toolSetChanged || match.mode === 'commit') {
+              branchSlot.historyIds = [];
+              branchSlot.conversationId = '';
+            }
+            let createMode = (!toolSetChanged && match.mode !== 'commit' && (match.mode === 'history' || match.mode === 'create' || match.mode === 'same-count') && branchSlot.historyIds.length > 0)
+              ? 'history'
+              : 'transcript';
+            if (match.mode === 'create' && !branchSlot.historyIds.length) createMode = 'create';
+            const created = await executeCreate(branchSlot, createMode, dynamicToolsDirective, effectiveTools);
             if (created.error) return jsonError(created.error.status, created.error.message, created.error.signIn);
             lastStreamInfo = { res: created.res, watchdog: created.watchdog, fresh: !!created.freshConversation, mode: createMode };
+            usedToolsForState = effectiveTools;
           }
 
           const id = `chatcmpl-${Date.now()}${Math.floor(Math.random() * 1000)}`;
@@ -1433,8 +1467,8 @@ export const TraeIdeaProvider = async () => ({
                 if (ok) break;
                 const prevText = resultAcc.content || (resultAcc.toolCalls[0] ? `Wrong tool attempted: ${resultAcc.toolCalls[0].name}` : '');
                 const hardDirective = typeof choice === 'object'
-                  ? `<critical_tool_call_requirement attempt="${attempt + 2}">\nYour previous response did not satisfy the caller's mandatory tool constraint (it returned: ${JSON.stringify(prevText.slice(0, 300))}).\nYou MUST respond with a tool call to client tool "${choice.name}" ONLY via run_mcp ({"server_name":"mcp_client","tool_name":"mcp_client_${choice.name}","args":{...}}) with valid JSON arguments matching its schema. Do NOT call Bash or any other tool. Do NOT output plain text.\n</critical_tool_call_requirement>`
-                  : `<critical_tool_call_requirement attempt="${attempt + 2}">\nYour previous response returned plain text instead of a tool call. You MUST call at least one of the provided client tools via run_mcp immediately. Never answer with plain text only.\n</critical_tool_call_requirement>`;
+                  ? `<critical_tool_call_requirement attempt="${attempt + 2}">\nYour previous response did not satisfy the caller's mandatory tool constraint (it returned: ${JSON.stringify(prevText.slice(0, 300))}).\nYou MUST respond with a native function/tool call to client tool "${choice.name}" using exact name="${choice.name}" and valid JSON arguments matching its schema. Do NOT call Bash or any other tool. Do NOT output plain text.\n</critical_tool_call_requirement>`
+                  : `<critical_tool_call_requirement attempt="${attempt + 2}">\nYour previous response returned plain text instead of a tool call. You MUST call at least one of the provided client tools directly via a native function/tool call using its exact name from your tool list immediately. Never answer with plain text only.\n</critical_tool_call_requirement>`;
                 // Retry in a fresh conversation from full client transcript + prior wrong attempt.
                 const retryChat = {
                   ...chat,
@@ -1450,12 +1484,43 @@ export const TraeIdeaProvider = async () => ({
                 if (!resultAcc.error) postProcess(resultAcc);
               }
             }
+            // Recovery for upstream tool-name routing failures (e.g. "consecutive
+            // invalid tool call 5 times" or "not available in given tool list"):
+            // never leak these as HTTP errors to Claude Code; retry once on a clean
+            // native conversation with the full current tool list, and fall back
+            // to a graceful stop message if it still fails.
+            if (isToolRoutingError(resultAcc) && effectiveTools.length > 0) {
+              dbg('tool-routing-retry', { message: resultAcc.error });
+              const routingDirective = `<tool_routing_recovery>\nThe previous attempt failed because a tool name could not be matched in the current upstream session. This is a brand new session with the full current tool list registered. Call tools DIRECTLY using their exact function names as listed in your current tool list (do not invent names, do not add mcp_client_ prefixes, and do not retry any tool whose result already appears in the transcript). Complete the user's task now.\n</tool_routing_recovery>`;
+              const recovered = await executeCreate(null, 'transcript', routingDirective, allClientTools.length ? allClientTools : effectiveTools);
+              if (!recovered.error) {
+                const retryAcc = await runFromRes(recovered.res, recovered.watchdog);
+                if (!retryAcc.error) {
+                  postProcess(retryAcc);
+                  if (!isToolRoutingError(retryAcc)) {
+                    resultAcc = retryAcc;
+                    freshForRetry = true;
+                    usedToolsForState = allClientTools.length ? allClientTools : effectiveTools;
+                  }
+                }
+              }
+              if (isToolRoutingError(resultAcc)) {
+                resultAcc = {
+                  ...newAccumulator(),
+                  content: buildToolRoutingFallbackText(),
+                  reasoning: '',
+                  toolCalls: [],
+                  finish: 'stop',
+                };
+                freshForRetry = false;
+              }
+            }
             if (resultAcc.error) {
               branchSlot.pending = new Map();
               dbg('nonstream-error', { code: resultAcc.errorCode, message: resultAcc.error });
               return jsonError(traeErrorStatus(resultAcc.errorCode), resultAcc.error, undefined, resultAcc.errorCode);
             }
-            commitState(resultAcc, { freshConversation: freshForRetry });
+            commitState(resultAcc, { freshConversation: freshForRetry, usedTools: usedToolsForState });
 
             if (!wantsStream) {
               const message = { role: 'assistant', content: resultAcc.toolCalls.length ? (resultAcc.content || null) : resultAcc.content };
@@ -1518,6 +1583,19 @@ export const TraeIdeaProvider = async () => ({
 
 function filterClientView(toolCalls, names) {
   return (toolCalls || []).filter((t) => names.has(t.name));
+}
+
+function matchClientToolName(name, allClientTools) {
+  if (!name || !allClientTools?.length) return null;
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const target = norm(name);
+  if (!target) return null;
+  const exact = allClientTools.filter((t) => norm(t.name) === target);
+  if (exact.length === 1) return exact[0].name;
+  // Strip legacy mcp_client_ wrapper noise and retry unique match
+  const stripped = norm(name.replace(/^mcp_client_/, ''));
+  const bySuffix = allClientTools.filter((t) => norm(t.name) === stripped);
+  return bySuffix.length === 1 ? bySuffix[0].name : null;
 }
 
 // Plain namespace object (not a plugin function / no .server) so magpie's

@@ -128,7 +128,7 @@ test('forced tool_choice retries on plain-text response then returns required to
   assert.equal(JSON.parse(tcs[0].function.arguments).file_path, 'E:\\a.txt');
   // Upstream first request tool list was narrowed to Read only
   const firstCreate = requests.find((x) => x.endpoint === 'create_agent_task');
-  assert.deepEqual(firstCreate.body.available_tool_list, ['mcp_client_Read']);
+  assert.deepEqual(firstCreate.body.available_tool_list, ['Read']);
 });
 
 test('forced tool_choice works for stream:true by collecting internally and emitting valid SSE tool_calls', async (t) => {

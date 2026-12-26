@@ -123,9 +123,9 @@ export function buildToolDirectives(chat, effectiveTools) {
   if (choice === 'none') {
     directives.push('<tool_choice mode="none">\nDo NOT call any tools in this response. Reply directly in plain natural-language text. Never emit <tool_call>, <｜DSML｜...>, JSON tool envelopes, or tool names.\n</tool_choice>');
   } else if (choice === 'required') {
-    directives.push('<tool_choice mode="required">\nYou MUST call at least one of the provided client tools using run_mcp in this response. Do NOT answer with plain text only and do NOT call `finish` without calling a client tool.\n</tool_choice>');
+    directives.push('<tool_choice mode="required">\nYou MUST call at least one of the provided client tools using a native function/tool call in this response, using its exact name from your function/tool list. Do NOT answer with plain text only and do NOT call `finish` without calling a client tool.\n</tool_choice>');
   } else if (typeof choice === 'object' && choice.name) {
-    directives.push(`<tool_choice mode="required">\nYou MUST call the client tool named "${choice.name}" (via run_mcp with tool_name="mcp_client_${choice.name}") in this response. It is forbidden to call any other tool (including finish, Bash, Shell, etc.), forbidden to run any command instead of calling "${choice.name}", and forbidden to reply with plain text only.\n</tool_choice>`);
+    directives.push(`<tool_choice mode="required">\nYou MUST call the client tool named "${choice.name}" directly using a native function/tool call in this response, with name="${choice.name}" and arguments matching its schema. It is forbidden to call any other tool (including finish, Bash, Shell, etc.), forbidden to run any command instead of calling "${choice.name}", and forbidden to reply with plain text only.\n</tool_choice>`);
   }
   if (disableParallel(chat)) {
     directives.push('<parallel_tool_calling disabled="true">\nDo NOT make parallel tool calls. Call at most ONE tool per turn, then wait for its result.\n</parallel_tool_calling>');
@@ -342,9 +342,22 @@ export function buildTranscriptPrompt(messages = [], { cancelNote = 'Tool execut
   }
 
   const topRule = 'Continue the conversation described in the transcript below. Each <tool_results> block records a tool call that ALREADY finished (status="success", "failed", or cancelled). Never re-run, retry, or resume any earlier or cancelled/unexecuted tool call unless the newest user message explicitly asks you to do so.';
-  const bottomRule = latestUserText.trim()
-    ? `<latest_user_instruction>\n${latestUserText}\n</latest_user_instruction>\n\nRespond directly to <latest_user_instruction> now. Do not repeat or resume any earlier tool commands from the transcript.`
-    : 'Now respond to the latest user message using the recorded tool results above (a failed tool result means the command FAILED, do not claim it succeeded). Do not re-run failed or cancelled tool calls.';
+  // Only point back to latestUserText when the conversation did NOT end on fresh
+  // tool results after that user message; otherwise tell the model to use those
+  // completed tool results to advance the user's task (critical after ToolSearch
+  // rebuilds so the model calls newly loaded tools instead of re-calling ToolSearch).
+  let lastNonSysRole = '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const r = messages[i]?.role;
+    if (r && r !== 'system' && r !== 'developer') { lastNonSysRole = r; break; }
+  }
+  const endsOnToolResult = lastNonSysRole === 'tool'
+    || (lastNonSysRole === 'user' && messages[messages.length - 1]?.content && Array.isArray(messages[messages.length - 1].content) && messages[messages.length - 1].content.some((p) => p?.type === 'tool_result'));
+  const bottomRule = endsOnToolResult
+    ? `<completed_tool_results_now>\nAll tool results recorded above are final and already returned. If those results loaded or unlocked other tools (for example ToolSearch), call the loaded tools directly now via native function/tool calls using their exact names. If the user's overall request requires data from other tools, call them now instead of summarizing. Only give a final plain-text answer if the user's overall goal is already fully achieved. Do NOT call discovery/loading tools again when their results are already recorded above.\n</completed_tool_results_now>`
+    : (latestUserText.trim()
+      ? `<latest_user_instruction>\n${latestUserText}\n</latest_user_instruction>\n\nRespond directly to <latest_user_instruction> now. Do not repeat or resume any earlier tool commands from the transcript.`
+      : 'Now respond to the latest user message using the recorded tool results above (a failed tool result means the command FAILED, do not claim it succeeded). Do not re-run failed or cancelled tool calls.');
 
   const sysAndRest = parts.filter((p) => p.startsWith('[system instructions]')).join('\n\n');
   const historyParts = parts.filter((p) => !p.startsWith('[system instructions]'));
